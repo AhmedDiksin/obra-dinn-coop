@@ -970,6 +970,15 @@ namespace ObraDinnCoop.Sync
                         save.general.officeHaveRevealedBook = (officeFlags & 4) != 0;
                         save.general.officeEndedOnce = (officeFlags & 8) != 0;
                     }
+                    else if (era == save.general.era)
+                    {
+                        // Monotone OR on Host within the same era (e.g., Office era 3) so Guest
+                        // progress is never dropped, without clobbering a Host Rewind() back to era 1.
+                        if ((officeFlags & 1) != 0) save.general.officePawReady = true;
+                        if ((officeFlags & 2) != 0) save.general.officePackageReady = true;
+                        if ((officeFlags & 4) != 0) save.general.officeHaveRevealedBook = true;
+                        if ((officeFlags & 8) != 0) save.general.officeEndedOnce = true;
+                    }
                 }
 
                 // Add distinct inventory items IN PLACE (never call SetData!).

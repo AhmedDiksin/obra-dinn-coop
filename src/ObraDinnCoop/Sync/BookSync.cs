@@ -21,6 +21,9 @@ namespace ObraDinnCoop.Sync
 
         // Cached reflection members for Book / Bookmark / BookSpec force-close and live refresh.
         private static bool _bookReflectionResolved;
+        private static readonly Dictionary<string, FaceSnapshotEntry> _shadowFaces =
+            new Dictionary<string, FaceSnapshotEntry>(StringComparer.Ordinal);
+        private static SaveData _shadowSaveInstance;
         private static FieldInfo _fiBookAnim;
         private static FieldInfo _fiAtomQueue;
         private static FieldInfo _fiBookContent;
@@ -66,7 +69,44 @@ namespace ObraDinnCoop.Sync
 
         public static void Tick()
         {
-            // No periodic work required; all state updates are event-driven.
+            if (ApplyGuard.IsActive)
+            {
+                return;
+            }
+            SaveData save = null;
+            try { save = SaveData.it; } catch { }
+            if (save != null && (save != _shadowSaveInstance || _shadowFaces.Count == 0))
+            {
+                SyncShadowFacesFromSave();
+            }
+        }
+
+        private static void SyncShadowFacesFromSave()
+        {
+            SaveData save = null;
+            try { save = SaveData.it; } catch { }
+            if (save == null || Manifest.it == null)
+            {
+                return;
+            }
+            _shadowSaveInstance = save;
+            _shadowFaces.Clear();
+            int count = Manifest.it.crewCount;
+            for (int i = 0; i < count; i++)
+            {
+                string cid = Manifest.it.GetCrewId(i);
+                if (string.IsNullOrEmpty(cid))
+                {
+                    continue;
+                }
+                SaveData.FaceDataRo f = save.faceRo[cid];
+                FaceSnapshotEntry entry = new FaceSnapshotEntry();
+                entry.Id = cid;
+                entry.NameId = CanonicalState.NormalizeId(f != null ? f.nameId : null);
+                entry.FateId = CanonicalState.NormalizeId(f != null ? f.fateId : null);
+                entry.MarkedCorrect = f != null && f.markedCorrect;
+                _shadowFaces[cid] = entry;
+            }
         }
 
         public static void Shutdown()
@@ -76,6 +116,8 @@ namespace ObraDinnCoop.Sync
                 return;
             }
             _initialized = false;
+            _shadowFaces.Clear();
+            _shadowSaveInstance = null;
 
             SessionManager.OnMessageReceived -= HandleMessage;
             SessionManager.OnSnapshotApplied -= HandleSnapshotApplied;
@@ -712,6 +754,7 @@ namespace ObraDinnCoop.Sync
                 }
 
                 RefreshOpenBook(newlyLockedIds.Count > 0);
+                SyncShadowFacesFromSave();
             }
 
             List<CanonicalSnapshot.FaceEntry> outFaces = new List<CanonicalSnapshot.FaceEntry>(modifiedMap.Values);
@@ -833,6 +876,7 @@ namespace ObraDinnCoop.Sync
                 }
 
                 RefreshOpenBook(newlyLockedLocal.Count > 0 || lockIds.Count > 0);
+                SyncShadowFacesFromSave();
             }
 
             FlightRecorder.Record("book.fate.applied", new Dictionary<string, object>
@@ -934,6 +978,7 @@ namespace ObraDinnCoop.Sync
             using (ApplyGuard.Enter())
             {
                 ApplyBookmarkToCache(snap.BookmarkCrewId);
+                SyncShadowFacesFromSave();
                 RefreshOpenBook(true);
             }
         }
@@ -1157,6 +1202,7 @@ namespace ObraDinnCoop.Sync
                         }
 
                         RefreshOpenBook(newlyLocked.Count > 0);
+                        SyncShadowFacesFromSave();
                     }
 
                     if (IsSyncActive())
@@ -1222,7 +1268,16 @@ namespace ObraDinnCoop.Sync
                 }
                 try
                 {
-                    __state = SnapshotAllFaces();
+                    // Prefer the persistent _shadowFaces baseline because FateEditor mutates
+                    // faceData.nameId / faceData.fateId BEFORE calling UpdateFateGuesses().
+                    if (_shadowFaces.Count > 0 && _shadowSaveInstance == SaveData.it)
+                    {
+                        __state = new List<FaceSnapshotEntry>(_shadowFaces.Values);
+                    }
+                    else
+                    {
+                        __state = SnapshotAllFaces();
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -1268,6 +1323,8 @@ namespace ObraDinnCoop.Sync
                             }
                         }
                     }
+
+                    SyncShadowFacesFromSave();
 
                     if (changed.Count == 0 && newlyLocked.Count == 0)
                     {
