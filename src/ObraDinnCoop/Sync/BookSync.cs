@@ -1007,8 +1007,14 @@ namespace ObraDinnCoop.Sync
                     }
 
                     string oldName = CanonicalState.NormalizeId(local.nameId);
+                    string oldFate = CanonicalState.NormalizeId(local.fateId);
                     string newName = CanonicalState.NormalizeId(fe.NameId);
                     string newFate = CanonicalState.NormalizeId(fe.FateId);
+
+                    if (newName == oldName && newFate == oldFate)
+                    {
+                        continue;
+                    }
 
                     if (newName != oldName && IsRealCrewId(newName))
                     {
@@ -1048,6 +1054,10 @@ namespace ObraDinnCoop.Sync
             }
 
             List<CanonicalSnapshot.FaceEntry> outFaces = new List<CanonicalSnapshot.FaceEntry>(modifiedMap.Values);
+            if (outFaces.Count == 0 && newlyLockedIds.Count == 0)
+            {
+                return;
+            }
             SessionManager.FateRevision = SessionManager.FateRevision + 1;
             BroadcastFateState(SessionManager.FateRevision, recentlyEditedFaceId, outFaces, newlyLockedIds, false);
 
@@ -1102,6 +1112,7 @@ namespace ObraDinnCoop.Sync
             SessionManager.FateRevision = revision;
 
             List<string> newlyLockedLocal = new List<string>();
+            int actualChanged = 0;
             using (ApplyGuard.Enter())
             {
                 for (int i = 0; i < incoming.Count; i++)
@@ -1123,8 +1134,15 @@ namespace ObraDinnCoop.Sync
                     }
 
                     bool wasLocked = local.markedCorrect;
+                    string oldName = CanonicalState.NormalizeId(local.nameId);
+                    string oldFate = CanonicalState.NormalizeId(local.fateId);
                     string normName = CanonicalState.NormalizeId(fe.NameId);
                     string normFate = CanonicalState.NormalizeId(fe.FateId);
+
+                    if (oldName != normName || oldFate != normFate || wasLocked != fe.MarkedCorrect)
+                    {
+                        actualChanged++;
+                    }
 
                     if (!wasLocked && fe.MarkedCorrect)
                     {
@@ -1132,7 +1150,6 @@ namespace ObraDinnCoop.Sync
                     }
                     else if (!local.markedCorrect && IsRealCrewId(normName))
                     {
-                        string oldName = CanonicalState.NormalizeId(local.nameId);
                         if (oldName != normName)
                         {
                             ClearDuplicateNameOnOtherUnlockedFaces(fe.Id, normName, null);
@@ -1184,9 +1201,9 @@ namespace ObraDinnCoop.Sync
             {
                 EmitToast("Confirmed " + newlyLockedLocal.Count + " fate(s)!");
             }
-            else if (authorIsHost && incoming.Count > 0)
+            else if (authorIsHost && actualChanged > 0)
             {
-                EmitPartnerFateToast(incoming.Count);
+                EmitPartnerFateToast(actualChanged);
             }
         }
 
