@@ -19,17 +19,26 @@ namespace ObraDinnCoop.Sync
 
         private const string ExploringToken = "__EXPLORING__";
         private const float LoadGuardSeconds = 0.75f;
+        private const float TransitionToastDebounceSeconds = 2.5f;
+        private const float TransitionRequestDebounceSeconds = 2.0f;
 
         private static bool _initialized;
         private static uint _lastAppliedEpoch;
         private static float _lastLoadIssuedAt = -100f;
         private static float _lastPollTime = -100f;
+        private static string _lastTransitionToastKey = string.Empty;
+        private static float _lastTransitionToastAt = -100f;
+        private static string _lastSentRequestTarget = string.Empty;
+        private static float _lastSentRequestAt = -100f;
+        private static string _lastLocalInitiatedTarget = string.Empty;
+        private static float _lastLocalInitiatedAt = -100f;
 
         private sealed class PendingTransition
         {
             public uint Epoch;
             public string Target;
             public bool Fast;
+            public bool InitiatorIsHost;
             public CanonicalSnapshot PreSnapshot;
             public bool ApplySnapshot;
         }
@@ -164,6 +173,12 @@ namespace ObraDinnCoop.Sync
             _pendingGuestOffsetScene = string.Empty;
             _pendingGuestShipJoinSync = false;
             _pendingGuestShipJoinDeadline = 0f;
+            _lastTransitionToastKey = string.Empty;
+            _lastTransitionToastAt = -100f;
+            _lastSentRequestTarget = string.Empty;
+            _lastSentRequestAt = -100f;
+            _lastLocalInitiatedTarget = string.Empty;
+            _lastLocalInitiatedAt = -100f;
 
             SessionManager.OnMessageReceived -= HandleMessage;
             SessionManager.OnSnapshotApplied -= HandleSnapshotApplied;
@@ -179,6 +194,12 @@ namespace ObraDinnCoop.Sync
             _pendingGuestOffsetScene = string.Empty;
             _pendingGuestShipJoinSync = false;
             _pendingGuestShipJoinDeadline = 0f;
+            _lastTransitionToastKey = string.Empty;
+            _lastTransitionToastAt = -100f;
+            _lastSentRequestTarget = string.Empty;
+            _lastSentRequestAt = -100f;
+            _lastLocalInitiatedTarget = string.Empty;
+            _lastLocalInitiatedAt = -100f;
         }
 
         private static bool IsSyncBlockedByMutant()
@@ -208,6 +229,34 @@ namespace ObraDinnCoop.Sync
                     Plugin.LogWarning("MemorySync.OnToast listener error: " + ex.Message);
                 }
             }
+        }
+
+        private static string NormalizeTransitionTarget(string target)
+        {
+            if (string.IsNullOrEmpty(target) || target == ExploringToken || target == "Ship")
+            {
+                return "Ship";
+            }
+            return target;
+        }
+
+        private static bool TargetsMatch(string a, string b)
+        {
+            return string.Equals(NormalizeTransitionTarget(a), NormalizeTransitionTarget(b), StringComparison.Ordinal);
+        }
+
+        private static void EmitTransitionToast(string key, string msg)
+        {
+            float now = Time.realtimeSinceStartup;
+            if (!string.IsNullOrEmpty(key)
+                && string.Equals(_lastTransitionToastKey, key, StringComparison.Ordinal)
+                && (now - _lastTransitionToastAt) < TransitionToastDebounceSeconds)
+            {
+                return;
+            }
+            _lastTransitionToastKey = key ?? string.Empty;
+            _lastTransitionToastAt = now;
+            EmitToast(msg);
         }
 
         private static void ResolveReflection()
@@ -340,7 +389,19 @@ namespace ObraDinnCoop.Sync
             }
 
             _lastLoadIssuedAt = now;
-            EmitToast("Entering " + FormatSceneToast(cmd.Target) + "...");
+            string friendly = FormatSceneToast(cmd.Target);
+            bool localInitiated = !cmd.InitiatorIsHost
+                || (TargetsMatch(_lastLocalInitiatedTarget, cmd.Target) && (now - _lastLocalInitiatedAt) < 4.0f);
+            if (localInitiated)
+            {
+                EmitTransitionToast("enter:" + friendly, "Entering " + friendly + "...");
+            }
+            else
+            {
+                EmitTransitionToast("req:" + friendly, "Partner requested: " + friendly);
+            }
+            _lastLocalInitiatedTarget = string.Empty;
+            _lastSentRequestTarget = string.Empty;
 
             FlightRecorder.Record("memory.transition.exec", new Dictionary<string, object>
             {
@@ -594,6 +655,11 @@ namespace ObraDinnCoop.Sync
 
         private static void BroadcastSceneTransitionCommand(string target, bool fast)
         {
+            BroadcastSceneTransitionCommand(target, fast, true);
+        }
+
+        private static void BroadcastSceneTransitionCommand(string target, bool fast, bool initiatorIsHost)
+        {
             if (!IsSyncActive() || !SessionManager.IsHost)
             {
                 return;
@@ -611,6 +677,7 @@ namespace ObraDinnCoop.Sync
                 bw.Write(target ?? string.Empty);
                 bw.Write(fast);
                 CanonicalState.WriteSnapshot(bw, preSnap);
+                bw.Write(initiatorIsHost);
             });
 
             SessionManager.SendReliable(MsgType.SceneTransitionCommand, payload);
@@ -620,6 +687,7 @@ namespace ObraDinnCoop.Sync
                 { "epoch", (int)epoch },
                 { "target", target ?? string.Empty },
                 { "fast", fast },
+                { "initiatorIsHost", initiatorIsHost },
                 { "stateHash", preSnap.StateHash }
             });
         }
@@ -630,6 +698,26 @@ namespace ObraDinnCoop.Sync
             {
                 return;
             }
+
+            float now = Time.realtimeSinceStartup;
+            string norm = NormalizeTransitionTarget(target);
+            if (_pendingTransition != null && TargetsMatch(_pendingTransition.Target, norm))
+            {
+                return;
+            }
+            if (string.Equals(_lastSentRequestTarget, norm, StringComparison.Ordinal)
+                && (now - _lastSentRequestAt) < TransitionRequestDebounceSeconds)
+            {
+                return;
+            }
+
+            _lastSentRequestTarget = norm;
+            _lastSentRequestAt = now;
+            _lastLocalInitiatedTarget = norm;
+            _lastLocalInitiatedAt = now;
+
+            string friendly = FormatSceneToast(target);
+            EmitTransitionToast("enter:" + friendly, "Entering " + friendly + "...");
 
             byte[] payload = Protocol.EncodePayload(delegate(BinaryWriter bw)
             {
@@ -1100,8 +1188,16 @@ namespace ObraDinnCoop.Sync
                 { "reason", reason ?? string.Empty }
             });
 
-            BroadcastSceneTransitionCommand(target, fast);
-            EmitToast("Partner requested: " + FormatSceneToast(target));
+            float now = Time.realtimeSinceStartup;
+            if (TargetsMatch(_lastLocalInitiatedTarget, target) && (now - _lastLoadIssuedAt) < TransitionToastDebounceSeconds)
+            {
+                // Host already initiated this exact transition — ignore duplicate/late partner request.
+                return;
+            }
+
+            string friendly = FormatSceneToast(target);
+            BroadcastSceneTransitionCommand(target, fast, false);
+            EmitTransitionToast("req:" + friendly, "Partner requested: " + friendly);
             ExecuteLocalSceneLoad(target);
         }
 
@@ -1116,6 +1212,11 @@ namespace ObraDinnCoop.Sync
             string target = br.ReadString();
             bool fast = br.ReadBoolean();
             CanonicalSnapshot preSnap = CanonicalState.ReadSnapshot(br);
+            bool initiatorIsHost = true;
+            if (br.BaseStream.Position < br.BaseStream.Length)
+            {
+                initiatorIsHost = br.ReadBoolean();
+            }
 
             if (epoch <= _lastAppliedEpoch)
             {
@@ -1133,6 +1234,7 @@ namespace ObraDinnCoop.Sync
             cmd.Epoch = epoch;
             cmd.Target = target;
             cmd.Fast = fast;
+            cmd.InitiatorIsHost = initiatorIsHost;
             cmd.PreSnapshot = preSnap;
             cmd.ApplySnapshot = preSnap != null;
 
@@ -1246,6 +1348,7 @@ namespace ObraDinnCoop.Sync
             cmd.Epoch = SessionManager.TransitionEpoch;
             cmd.Target = target;
             cmd.Fast = true;
+            cmd.InitiatorIsHost = true;
             cmd.PreSnapshot = null;
             cmd.ApplySnapshot = false;
             _pendingTransition = cmd;
@@ -1590,10 +1693,14 @@ namespace ObraDinnCoop.Sync
 
                 if (SessionManager.IsHost)
                 {
-                    BroadcastSceneTransitionCommand(momentId, true);
-                    EmitToast("Entering " + FormatSceneToast(momentId) + "...");
+                    float now = Time.realtimeSinceStartup;
+                    _lastLocalInitiatedTarget = NormalizeTransitionTarget(momentId);
+                    _lastLocalInitiatedAt = now;
+                    _lastLoadIssuedAt = now;
+                    string friendly = FormatSceneToast(momentId);
+                    BroadcastSceneTransitionCommand(momentId, true, true);
+                    EmitTransitionToast("enter:" + friendly, "Entering " + friendly + "...");
                     BookSync.ForceCloseBookForSceneChange();
-                    _lastLoadIssuedAt = Time.realtimeSinceStartup;
                     return true;
                 }
 
@@ -1614,10 +1721,17 @@ namespace ObraDinnCoop.Sync
 
                 if (SessionManager.IsHost)
                 {
-                    BroadcastSceneTransitionCommand(ExploringToken, true);
-                    EmitToast("Returning to Ship...");
+                    float now = Time.realtimeSinceStartup;
+                    if (TargetsMatch(_lastLocalInitiatedTarget, ExploringToken) && (now - _lastLoadIssuedAt) < LoadGuardSeconds)
+                    {
+                        return false;
+                    }
+                    _lastLocalInitiatedTarget = "Ship";
+                    _lastLocalInitiatedAt = now;
+                    _lastLoadIssuedAt = now;
+                    BroadcastSceneTransitionCommand(ExploringToken, true, true);
+                    EmitTransitionToast("enter:Ship", "Entering Ship...");
                     BookSync.ForceCloseBookForSceneChange();
-                    _lastLoadIssuedAt = Time.realtimeSinceStartup;
                     return true;
                 }
 
@@ -1638,10 +1752,13 @@ namespace ObraDinnCoop.Sync
 
                 if (SessionManager.IsHost)
                 {
-                    BroadcastSceneTransitionCommand("Ship", true);
-                    EmitToast("Boarding Obra Dinn...");
+                    float now = Time.realtimeSinceStartup;
+                    _lastLocalInitiatedTarget = "Ship";
+                    _lastLocalInitiatedAt = now;
+                    _lastLoadIssuedAt = now;
+                    BroadcastSceneTransitionCommand("Ship", true, true);
+                    EmitTransitionToast("enter:Ship", "Entering Ship...");
                     BookSync.ForceCloseBookForSceneChange();
-                    _lastLoadIssuedAt = Time.realtimeSinceStartup;
                     return true;
                 }
 
@@ -1712,7 +1829,7 @@ namespace ObraDinnCoop.Sync
                     return;
                 }
                 string id = corpseBox.visitMomentId ?? string.Empty;
-                EmitToast("Entering linked memory...");
+                EmitTransitionToast("inception:" + id, "Entering linked memory...");
                 FlightRecorder.Record("memory.inception.started", new Dictionary<string, object> { { "momentId", id } });
             }
         }

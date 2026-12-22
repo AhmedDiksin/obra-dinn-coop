@@ -472,16 +472,16 @@ namespace ObraDinnCoop.Sync
                 GameObject diamond = GameObject.CreatePrimitive(PrimitiveType.Cube);
                 diamond.name = "Diamond";
                 diamond.transform.SetParent(root.transform, false);
-                diamond.transform.localPosition = new Vector3(0f, 0.25f, 0f);
+                diamond.transform.localPosition = new Vector3(0f, 0.30f, 0f);
                 diamond.transform.localEulerAngles = new Vector3(45f, 0f, 45f);
-                diamond.transform.localScale = new Vector3(0.18f, 0.18f, 0.18f);
+                diamond.transform.localScale = new Vector3(0.22f, 0.22f, 0.22f);
                 RemotePlayerPuppet.PrepareSectionedPrimitive(diamond, mat);
 
                 GameObject beam = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
                 beam.name = "Beam";
                 beam.transform.SetParent(root.transform, false);
-                beam.transform.localPosition = new Vector3(0f, 0.9f, 0f);
-                beam.transform.localScale = new Vector3(0.03f, 0.85f, 0.03f);
+                beam.transform.localPosition = new Vector3(0f, 1.0f, 0f);
+                beam.transform.localScale = new Vector3(0.04f, 1.0f, 0.04f);
                 RemotePlayerPuppet.PrepareSectionedPrimitive(beam, mat);
 
                 ping.MarkerRoot = root;
@@ -558,16 +558,16 @@ namespace ObraDinnCoop.Sync
 
                         if (ping.DiamondTransform != null)
                         {
-                            ping.DiamondTransform.localPosition = new Vector3(0f, 0.30f + 0.08f * Mathf.Sin(now * 4.0f), 0f);
+                            ping.DiamondTransform.localPosition = new Vector3(0f, 0.34f + 0.08f * Mathf.Sin(now * 4.0f), 0f);
                             ping.DiamondTransform.localEulerAngles = new Vector3(45f, now * 110f, 45f);
-                            float ds = 0.18f * pulse * fade;
+                            float ds = 0.22f * pulse * fade;
                             ping.DiamondTransform.localScale = new Vector3(ds, ds, ds);
                         }
                         if (ping.BeamTransform != null)
                         {
-                            float bh = 0.85f * (0.80f + 0.25f * Mathf.Sin(now * 5.0f)) * fade;
+                            float bh = 1.0f * (0.80f + 0.25f * Mathf.Sin(now * 5.0f)) * fade;
                             ping.BeamTransform.localPosition = new Vector3(0f, bh, 0f);
-                            float bw = 0.03f * fade;
+                            float bw = 0.04f * fade;
                             ping.BeamTransform.localScale = new Vector3(bw, bh, bw);
                         }
                     }

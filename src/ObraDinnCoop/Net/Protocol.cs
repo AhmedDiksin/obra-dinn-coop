@@ -23,6 +23,7 @@ namespace ObraDinnCoop.Net
         FateStateBroadcast = 0x31,
         BookmarkUpdate = 0x32,
         BookRevealUpdate = 0x33,
+        BookRevealReady = 0x34,
 
         SceneTransitionRequest = 0x40,
         SceneTransitionCommand = 0x41,

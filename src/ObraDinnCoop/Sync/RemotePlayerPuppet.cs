@@ -20,7 +20,7 @@ namespace ObraDinnCoop.Sync
         private const string PuppetRootName = "ObraDinnCoop_RemotePlayerPuppet";
         private const float SmoothSpeed = 14f;
         private const float SnapDistanceSq = 36f; // 6 m
-        private const float CloseCullDistance = 0.65f;
+        private const float CloseCullDistance = 1.05f;
 
         // Bone indices for the 67-bindpose native OneBit/Human skeleton (verified live on Ship).
         private const int B_Hips = 0;
@@ -147,6 +147,7 @@ namespace ObraDinnCoop.Sync
         private static int _crewLayer = -1;
 
         public static bool IsVisible { get { return _isVisible && !_isCulledClose; } }
+        public static bool IsCulledClose { get { return _isCulledClose; } }
         public static bool IsUsingNativeRig { get { return _usingNativeRig; } }
         public static string CurrentScene { get { return _targetScene; } }
         public static Vector3 CurrentPosition { get { return _currentPos; } }

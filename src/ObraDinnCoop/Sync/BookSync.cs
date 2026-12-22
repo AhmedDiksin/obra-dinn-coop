@@ -6,6 +6,7 @@ using HarmonyLib;
 using ObraDinnCoop.Bridge;
 using ObraDinnCoop.Net;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace ObraDinnCoop.Sync
 {
@@ -16,8 +17,21 @@ namespace ObraDinnCoop.Sync
         private const byte RevealKindPage = 1;
         private const byte RevealKindChapter = 2;
         private const byte RevealKindChart = 3;
+        private const float RevealBarrierTimeoutSeconds = 10.0f;
 
         private static bool _initialized;
+
+        // Memory-to-book reveal snap & sync barrier state.
+        private static bool _inRevealNewPages;
+        private static bool _revealBarrierActive;
+        private static string _revealBarrierMomentId = string.Empty;
+        private static bool _revealBarrierLocalReady;
+        private static bool _revealBarrierRemoteReady;
+        private static float _revealBarrierWaitStartTime;
+        private static bool _revealBarrierToastShown;
+        private static string _remoteRevealReadyMomentId = string.Empty;
+        private static float _remoteRevealReadyAt = -100f;
+        private static ExitPortal _deferredOpenPortal;
 
         // Cached reflection members for Book / Bookmark / BookSpec force-close and live refresh.
         private static bool _bookReflectionResolved;
@@ -33,6 +47,7 @@ namespace ObraDinnCoop.Sync
         private static MethodInfo _miCloseAllPopupsInstantly;
         private static MethodInfo _miCloseTopPopupInstantly;
         private static MethodInfo _miAtomQueueClear;
+        private static MethodInfo _miQueueAnim;
 
         private sealed class FaceSnapshotEntry
         {
@@ -62,6 +77,7 @@ namespace ObraDinnCoop.Sync
 
             SessionManager.OnMessageReceived += HandleMessage;
             SessionManager.OnSnapshotApplied += HandleSnapshotApplied;
+            SessionManager.OnPeerDisconnected += HandlePeerDisconnected;
 
             RegisterBridgeVerbs();
             Plugin.LogInfo("BookSync initialized.");
@@ -69,6 +85,7 @@ namespace ObraDinnCoop.Sync
 
         public static void Tick()
         {
+            TickRevealBarrier();
             if (ApplyGuard.IsActive)
             {
                 return;
@@ -121,6 +138,229 @@ namespace ObraDinnCoop.Sync
 
             SessionManager.OnMessageReceived -= HandleMessage;
             SessionManager.OnSnapshotApplied -= HandleSnapshotApplied;
+            SessionManager.OnPeerDisconnected -= HandlePeerDisconnected;
+            ResetRevealBarrier(true);
+        }
+
+        private static void HandlePeerDisconnected()
+        {
+            ResetRevealBarrier(true);
+        }
+
+        public static bool IsRevealBarrierHolding(string momentId)
+        {
+            if (!IsSyncActive() || !_revealBarrierActive || _revealBarrierRemoteReady)
+            {
+                return false;
+            }
+            if (string.IsNullOrEmpty(momentId) || string.IsNullOrEmpty(_revealBarrierMomentId))
+            {
+                return false;
+            }
+            return string.Equals(_revealBarrierMomentId, momentId, StringComparison.Ordinal);
+        }
+
+        private static string GetActiveSceneName()
+        {
+            try
+            {
+                Scene s = SceneManager.GetActiveScene();
+                return s.IsValid() ? (s.name ?? string.Empty) : string.Empty;
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        private static void BeginRevealBarrier(string momentId)
+        {
+            if (string.IsNullOrEmpty(momentId) || !IsSyncActive())
+            {
+                return;
+            }
+            float now = Time.realtimeSinceStartup;
+            bool partnerAlreadyReady = string.Equals(_remoteRevealReadyMomentId, momentId, StringComparison.Ordinal)
+                && (now - _remoteRevealReadyAt) < 30.0f;
+
+            _revealBarrierActive = true;
+            _revealBarrierMomentId = momentId;
+            _revealBarrierLocalReady = false;
+            _revealBarrierRemoteReady = partnerAlreadyReady;
+            _revealBarrierWaitStartTime = now;
+            _revealBarrierToastShown = false;
+            _deferredOpenPortal = null;
+
+            if (partnerAlreadyReady)
+            {
+                _remoteRevealReadyMomentId = string.Empty;
+            }
+
+            FlightRecorder.Record("book.reveal.barrier_begin", new Dictionary<string, object>
+            {
+                { "momentId", momentId },
+                { "partnerAlreadyReady", partnerAlreadyReady }
+            });
+        }
+
+        private static void TickRevealBarrier()
+        {
+            if (!_revealBarrierActive)
+            {
+                return;
+            }
+
+            if (!IsSyncActive())
+            {
+                ReleaseRevealBarrier("disconnected");
+                return;
+            }
+
+            string activeScene = GetActiveSceneName();
+            if (!string.IsNullOrEmpty(activeScene) && !string.Equals(activeScene, _revealBarrierMomentId, StringComparison.Ordinal))
+            {
+                ResetRevealBarrier(false);
+                return;
+            }
+
+            float now = Time.realtimeSinceStartup;
+            if (!_revealBarrierLocalReady)
+            {
+                bool done = false;
+                try
+                {
+                    done = (Book.active == null) || !Book.active.inAnim;
+                }
+                catch
+                {
+                    done = true;
+                }
+                if (done)
+                {
+                    _revealBarrierLocalReady = true;
+                    _revealBarrierWaitStartTime = now;
+                    SendBookRevealReady(_revealBarrierMomentId);
+                    FlightRecorder.Record("book.reveal.local_ready", new Dictionary<string, object>
+                    {
+                        { "momentId", _revealBarrierMomentId }
+                    });
+                    if (!_revealBarrierRemoteReady && !_revealBarrierToastShown)
+                    {
+                        _revealBarrierToastShown = true;
+                        EmitToast("Waiting for partner to finish Logbook reveal...");
+                    }
+                }
+            }
+
+            if (_revealBarrierLocalReady)
+            {
+                if (_revealBarrierRemoteReady)
+                {
+                    ReleaseRevealBarrier("both_ready");
+                }
+                else if ((now - _revealBarrierWaitStartTime) >= RevealBarrierTimeoutSeconds)
+                {
+                    ReleaseRevealBarrier("timeout");
+                }
+            }
+        }
+
+        private static void ReleaseRevealBarrier(string reason)
+        {
+            string mid = _revealBarrierMomentId;
+            ExitPortal portal = _deferredOpenPortal;
+            ResetRevealBarrier(false);
+
+            FlightRecorder.Record("book.reveal.barrier_released", new Dictionary<string, object>
+            {
+                { "momentId", mid ?? string.Empty },
+                { "reason", reason ?? string.Empty }
+            });
+
+            if (portal != null)
+            {
+                try
+                {
+                    if (portal.gameObject != null)
+                    {
+                        portal.mode = ExitPortal.Mode.Open;
+                        portal.PlayOpenAudio();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Plugin.LogWarning("ReleaseRevealBarrier portal open warning: " + ex.Message);
+                }
+            }
+        }
+
+        private static void ResetRevealBarrier(bool openDeferredPortal)
+        {
+            ExitPortal portal = _deferredOpenPortal;
+            _deferredOpenPortal = null;
+            _revealBarrierActive = false;
+            _revealBarrierMomentId = string.Empty;
+            _revealBarrierLocalReady = false;
+            _revealBarrierRemoteReady = false;
+            _revealBarrierWaitStartTime = 0f;
+            _revealBarrierToastShown = false;
+            _remoteRevealReadyMomentId = string.Empty;
+            _remoteRevealReadyAt = -100f;
+            _inRevealNewPages = false;
+
+            if (openDeferredPortal && portal != null)
+            {
+                try
+                {
+                    if (portal.gameObject != null)
+                    {
+                        portal.mode = ExitPortal.Mode.Open;
+                        portal.PlayOpenAudio();
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private static void SendBookRevealReady(string momentId)
+        {
+            if (!IsSyncActive() || string.IsNullOrEmpty(momentId))
+            {
+                return;
+            }
+            byte[] payload = Protocol.EncodePayload(delegate(BinaryWriter bw)
+            {
+                bw.Write(momentId);
+            });
+            SessionManager.SendReliable(MsgType.BookRevealReady, payload);
+        }
+
+        private static void HandleBookRevealReady(BinaryReader br)
+        {
+            string momentId = br.ReadString();
+            if (string.IsNullOrEmpty(momentId))
+            {
+                return;
+            }
+            FlightRecorder.Record("book.reveal.remote_ready", new Dictionary<string, object>
+            {
+                { "momentId", momentId }
+            });
+            if (_revealBarrierActive && string.Equals(_revealBarrierMomentId, momentId, StringComparison.Ordinal))
+            {
+                _revealBarrierRemoteReady = true;
+                if (_revealBarrierLocalReady)
+                {
+                    ReleaseRevealBarrier("both_ready");
+                }
+            }
+            else
+            {
+                _remoteRevealReadyMomentId = momentId;
+                _remoteRevealReadyAt = Time.realtimeSinceStartup;
+            }
         }
 
         private static void EmitToast(string msg)
@@ -166,6 +406,7 @@ namespace ObraDinnCoop.Sync
             _fiBookmark = bt.GetField("bookmark", instNonPub);
             _miCloseAllPopupsInstantly = bt.GetMethod("CloseAllPopupsInstantly", instNonPub, null, new Type[] { typeof(bool) }, null);
             _miCloseTopPopupInstantly = bt.GetMethod("CloseTopPopupInstantly", instNonPub, null, Type.EmptyTypes, null);
+            _miQueueAnim = bt.GetMethod("QueueAnim", instNonPub, null, new Type[] { typeof(BookAnim.Atom) }, null);
 
             if (_fiAtomQueue != null && _fiAtomQueue.FieldType != null)
             {
@@ -677,6 +918,9 @@ namespace ObraDinnCoop.Sync
                     break;
                 case MsgType.BookRevealUpdate:
                     HandleBookRevealUpdate(br);
+                    break;
+                case MsgType.BookRevealReady:
+                    HandleBookRevealReady(br);
                     break;
             }
         }
@@ -1406,13 +1650,44 @@ namespace ObraDinnCoop.Sync
         [HarmonyPatch(typeof(Book), "RevealNewPages", new Type[] { typeof(string) })]
         private static class Patch_BookRevealNewPages
         {
-            private static void Prefix(string momentId, out RevealPagesState __state)
+            private static void Prefix(Book __instance, string momentId, out RevealPagesState __state)
             {
                 __state = null;
                 if (ApplyGuard.IsActive || !IsSyncActive() || string.IsNullOrEmpty(momentId))
                 {
                     return;
                 }
+                ResolveBookReflection();
+                // Clear stale queued turns so both players start the reveal cleanly from the same point.
+                if (__instance != null)
+                {
+                    try
+                    {
+                        if (_fiAtomQueue != null)
+                        {
+                            object q = _fiAtomQueue.GetValue(__instance);
+                            if (q != null)
+                            {
+                                MethodInfo clearMi = _miAtomQueueClear ?? q.GetType().GetMethod("Clear", BindingFlags.Instance | BindingFlags.Public);
+                                if (clearMi != null) clearMi.Invoke(q, null);
+                            }
+                        }
+                        if (_fiBookAnim != null)
+                        {
+                            BookAnim ba = _fiBookAnim.GetValue(__instance) as BookAnim;
+                            if (ba != null && ba.isPlaying)
+                            {
+                                ba.EndInstantly();
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+                _inRevealNewPages = true;
+                BeginRevealBarrier(momentId);
+
                 RevealPagesState st = new RevealPagesState();
                 st.MomentId = momentId;
                 try
@@ -1436,6 +1711,7 @@ namespace ObraDinnCoop.Sync
 
             private static void Postfix(string momentId, RevealPagesState __state)
             {
+                _inRevealNewPages = false;
                 if (__state == null || ApplyGuard.IsActive || !IsSyncActive())
                 {
                     return;
@@ -1455,6 +1731,64 @@ namespace ObraDinnCoop.Sync
                 catch
                 {
                 }
+            }
+
+            private static Exception Finalizer(Exception __exception)
+            {
+                _inRevealNewPages = false;
+                return __exception;
+            }
+        }
+
+        [HarmonyPatch(typeof(Book), "QueueLeafing", new Type[] { typeof(BookSpec.PageSpec), typeof(BookSpec.PageSpec), typeof(int) })]
+        private static class Patch_BookQueueLeafing
+        {
+            private static bool Prefix(Book __instance, BookSpec.PageSpec fromPageSpec, BookSpec.PageSpec toPageSpec, ref float __result)
+            {
+                if (!_inRevealNewPages || !IsSyncActive() || __instance == null)
+                {
+                    return true;
+                }
+                if (fromPageSpec == null || toPageSpec == null || fromPageSpec == toPageSpec)
+                {
+                    __result = 0f;
+                    return false;
+                }
+                ResolveBookReflection();
+                if (_miQueueAnim == null)
+                {
+                    return true;
+                }
+                try
+                {
+                    const float snapDuration = 0.15f;
+                    _miQueueAnim.Invoke(__instance, new object[] { BookAnim.MakeChangePage(fromPageSpec, toPageSpec, snapDuration) });
+                    __result = snapDuration;
+                    return false;
+                }
+                catch
+                {
+                    return true;
+                }
+            }
+        }
+
+        [HarmonyPatch(typeof(ExitPortal), "set_mode", new Type[] { typeof(ExitPortal.Mode) })]
+        private static class Patch_ExitPortalSetMode
+        {
+            private static bool Prefix(ExitPortal __instance, ExitPortal.Mode value)
+            {
+                if (value == ExitPortal.Mode.Open && __instance != null && IsRevealBarrierHolding(__instance.momentId))
+                {
+                    _deferredOpenPortal = __instance;
+                    if (!_revealBarrierToastShown)
+                    {
+                        _revealBarrierToastShown = true;
+                        EmitToast("Waiting for partner to finish Logbook reveal...");
+                    }
+                    return false;
+                }
+                return true;
             }
         }
 

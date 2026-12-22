@@ -51,6 +51,8 @@ namespace ObraDinnCoop.Sync
         private static bool _pendingWatchPickupSync;
         private static bool _wasConnected;
         private static string _remoteWatchBoxPath;
+        private static string _lastPropToastKey = string.Empty;
+        private static float _lastPropToastAt = -100f;
 
         public static void Initialize()
         {
@@ -812,9 +814,17 @@ namespace ObraDinnCoop.Sync
                 applied = ApplyPropStateInCurrentScene(objectPath, boolParam, boolValue, used);
             }
 
-            if (applied)
+            if (applied && (boolValue || string.IsNullOrEmpty(boolParam)))
             {
-                EmitToast("Partner interacted with " + FormatFriendlyPropName(objectPath));
+                string friendly = FormatFriendlyPropName(objectPath);
+                string toastKey = StripPropKeySuffix(objectPath) + "|" + boolParam;
+                float now = Time.realtimeSinceStartup;
+                if (!string.Equals(_lastPropToastKey, toastKey, StringComparison.Ordinal) || (now - _lastPropToastAt) >= 1.2f)
+                {
+                    _lastPropToastKey = toastKey;
+                    _lastPropToastAt = now;
+                    EmitToast("Partner interacted with " + friendly);
+                }
             }
         }
 

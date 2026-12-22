@@ -54,6 +54,7 @@ namespace ObraDinnCoop.UI
         private static Rect _rectQuickChatBar;
         private static Rect _rectQuickChatField;
         private static Rect _rectQuickChatSendBtn;
+        private static Rect _lastHudStatusRect;
 
         private static readonly object _synthLock = new object();
         private static readonly Queue<SyntheticClick> _pendingClicks = new Queue<SyntheticClick>();
@@ -211,6 +212,13 @@ namespace ObraDinnCoop.UI
             {
                 _toasts.RemoveAt(0);
             }
+            try
+            {
+                FlightRecorder.Record("ui.toast", new Dictionary<string, object> { { "text", msg } });
+            }
+            catch
+            {
+            }
         }
 
         public static void Tick()
@@ -275,6 +283,15 @@ namespace ObraDinnCoop.UI
             EnsureStyles();
 
             bool bookOpen = IsBookOpen();
+            string statusText = null;
+            if (SessionManager.IsConnected)
+            {
+                _lastHudStatusRect = ComputeStatusPillRect(out statusText);
+            }
+            else
+            {
+                _lastHudStatusRect = new Rect(0f, 0f, 0f, 0f);
+            }
 
             // World-to-screen partner & ping labels (hidden inside the logbook overlay).
             if (!bookOpen && !RemotePlayerPuppet.IsNonPlayScene(GetActiveSceneName()))
@@ -285,7 +302,7 @@ namespace ObraDinnCoop.UI
             // Always-light corner status pill when connected.
             if (SessionManager.IsConnected)
             {
-                DrawStatusPill();
+                DrawStatusPill(_lastHudStatusRect, statusText);
             }
 
             // Fading bottom-left toast stack.
@@ -333,19 +350,36 @@ namespace ObraDinnCoop.UI
             return "In Game";
         }
 
-        private static void DrawStatusPill()
+        private static Rect ComputeStatusPillRect(out string text)
         {
             string peerNick = string.IsNullOrEmpty(SessionManager.PeerNick) ? "Partner" : SessionManager.PeerNick;
             string pScene = FormatSceneDisplay(RemotePlayerPuppet.CurrentScene);
             string held = PlayerSync.GetHeldStateLabel(RemotePlayerPuppet.CurrentHeldState);
             int rtt = (int)Math.Round(SessionManager.RttMs);
 
-            string text = string.Format("CO-OP | {0}: {1} ({2}) | {3} ms", peerNick, pScene, held, rtt);
+            text = string.Format("CO-OP | {0}: {1} ({2}) | {3} ms", peerNick, pScene, held, rtt);
             Vector2 size = _stylePill.CalcSize(new GUIContent(text));
             float w = size.x + 18f;
             float h = 24f;
-            Rect r = new Rect(Screen.width - w - 12f, 12f, w, h);
+            return new Rect(Screen.width - w - 12f, 12f, w, h);
+        }
 
+        private static bool OverlapsHudStatus(Rect r, float pad)
+        {
+            if (_lastHudStatusRect.width <= 0f || _lastHudStatusRect.height <= 0f)
+            {
+                return false;
+            }
+            Rect expanded = new Rect(
+                _lastHudStatusRect.x - pad,
+                _lastHudStatusRect.y - pad,
+                _lastHudStatusRect.width + pad * 2f,
+                _lastHudStatusRect.height + pad * 2f);
+            return r.Overlaps(expanded);
+        }
+
+        private static void DrawStatusPill(Rect r, string text)
+        {
             DrawBorderedBox(r, _texPillBg, _texCream, 1f);
             GUI.Label(r, text, _stylePill);
         }
@@ -359,7 +393,7 @@ namespace ObraDinnCoop.UI
             }
             Camera cam = pl.mainCamera;
 
-            if (RemotePlayerPuppet.IsVisible)
+            if (RemotePlayerPuppet.IsVisible && !RemotePlayerPuppet.IsCulledClose)
             {
                 string nick = string.IsNullOrEmpty(SessionManager.PeerNick) ? "Partner" : SessionManager.PeerNick;
                 DrawProjectedTag(cam, RemotePlayerPuppet.HeadWorldPosition, "[" + nick + "]");
@@ -370,7 +404,7 @@ namespace ObraDinnCoop.UI
             {
                 PlayerSync.ActiveCluePing p = pings[i];
                 if (p == null) continue;
-                DrawProjectedTag(cam, p.Position + new Vector3(0f, 1.85f, 0f), "[PING: " + p.Label + "]");
+                DrawPingIndicator(cam, p);
             }
         }
 
@@ -392,6 +426,88 @@ namespace ObraDinnCoop.UI
             float guiX = Mathf.Clamp(sp.x - w * 0.5f, 4f, Screen.width - w - 4f);
             float guiY = Mathf.Clamp((Screen.height - sp.y) - h, 4f, Screen.height - h - 4f);
             Rect r = new Rect(guiX, guiY, w, h);
+
+            if (OverlapsHudStatus(r, 4f))
+            {
+                return;
+            }
+
+            DrawBorderedBox(r, _texPillBg, _texCream, 1f);
+            GUI.Label(r, text, _styleWorldTag);
+        }
+
+        private static void DrawPingIndicator(Camera cam, PlayerSync.ActiveCluePing p)
+        {
+            Vector3 worldPos = p.Position + new Vector3(0f, 1.85f, 0f);
+            Vector3 sp = cam.WorldToScreenPoint(worldPos);
+            const float margin = 20f;
+
+            bool inFront = sp.z > 0.1f;
+            bool inside = inFront
+                && sp.x >= margin && sp.x <= (Screen.width - margin)
+                && sp.y >= margin && sp.y <= (Screen.height - margin);
+
+            if (inside && sp.z <= 49f)
+            {
+                DrawProjectedTag(cam, worldPos, "[PING: " + p.Label + "]");
+                return;
+            }
+
+            // Off-screen or behind-camera directional indicator.
+            float cx = Screen.width * 0.5f;
+            float cy = Screen.height * 0.5f;
+            float dx = sp.x - cx;
+            float dy = (Screen.height - sp.y) - cy;
+            if (sp.z < 0f)
+            {
+                dx = -dx;
+                dy = -dy;
+            }
+            if (Mathf.Abs(dx) < 0.001f && Mathf.Abs(dy) < 0.001f)
+            {
+                dy = 1f;
+            }
+
+            int distM = Mathf.Max(0, Mathf.RoundToInt(Vector3.Distance(cam.transform.position, p.Position)));
+            string baseLabel = string.IsNullOrEmpty(p.Label) ? "Clue" : p.Label;
+            float normX = dx / Mathf.Max(1f, cx - margin);
+            float normY = dy / Mathf.Max(1f, cy - margin);
+            string text;
+            if (Mathf.Abs(normX) >= Mathf.Abs(normY))
+            {
+                text = dx < 0f
+                    ? string.Format("\u25C4 {0} ({1}m)", baseLabel, distM)
+                    : string.Format("{0} ({1}m) \u25BA", baseLabel, distM);
+            }
+            else
+            {
+                text = dy < 0f
+                    ? string.Format("\u25B2 {0} ({1}m)", baseLabel, distM)
+                    : string.Format("\u25BC {0} ({1}m)", baseLabel, distM);
+            }
+
+            Vector2 sz = _styleWorldTag.CalcSize(new GUIContent(text));
+            float w = sz.x + 12f;
+            float h = sz.y + 6f;
+            float minX = 12f + w * 0.5f;
+            float maxX = Mathf.Max(minX, Screen.width - 12f - w * 0.5f);
+            float minY = 12f + h * 0.5f;
+            float maxY = Mathf.Max(minY, Screen.height - 12f - h * 0.5f);
+            float halfW = Mathf.Max(1f, (maxX - minX) * 0.5f);
+            float halfH = Mathf.Max(1f, (maxY - minY) * 0.5f);
+
+            float sx = Mathf.Abs(dx) > 0.0001f ? halfW / Mathf.Abs(dx) : float.MaxValue;
+            float sy = Mathf.Abs(dy) > 0.0001f ? halfH / Mathf.Abs(dy) : float.MaxValue;
+            float s = Mathf.Min(sx, sy);
+
+            float centerX = Mathf.Clamp(cx + dx * s, minX, maxX);
+            float centerY = Mathf.Clamp(cy + dy * s, minY, maxY);
+            Rect r = new Rect(centerX - w * 0.5f, centerY - h * 0.5f, w, h);
+
+            if (OverlapsHudStatus(r, 4f))
+            {
+                r.y = Mathf.Clamp(_lastHudStatusRect.yMax + 8f, 12f, Mathf.Max(12f, Screen.height - h - 12f));
+            }
 
             DrawBorderedBox(r, _texPillBg, _texCream, 1f);
             GUI.Label(r, text, _styleWorldTag);
