@@ -213,10 +213,27 @@ namespace ObraDinnCoop.UI
             }
         }
 
+        private static string FormatSceneDisplay(string scene)
+        {
+            if (string.IsNullOrEmpty(scene))
+            {
+                return "?";
+            }
+            if (scene == "Ship" || scene == "Office" || scene == "Title" || scene == "Intro" || scene == "Tally" || scene == "Credits")
+            {
+                return scene;
+            }
+            if (scene.StartsWith("d0", StringComparison.Ordinal))
+            {
+                return "In Memory";
+            }
+            return "In Game";
+        }
+
         private static void DrawStatusPill()
         {
             string peerNick = string.IsNullOrEmpty(SessionManager.PeerNick) ? "Partner" : SessionManager.PeerNick;
-            string pScene = string.IsNullOrEmpty(RemotePlayerPuppet.CurrentScene) ? "?" : RemotePlayerPuppet.CurrentScene;
+            string pScene = FormatSceneDisplay(RemotePlayerPuppet.CurrentScene);
             string held = PlayerSync.GetHeldStateLabel(RemotePlayerPuppet.CurrentHeldState);
             int rtt = (int)Math.Round(SessionManager.RttMs);
 
@@ -472,7 +489,7 @@ namespace ObraDinnCoop.UI
                 y += 18f;
 
                 string peerNick = string.IsNullOrEmpty(SessionManager.PeerNick) ? "Partner" : SessionManager.PeerNick;
-                string pScene = string.IsNullOrEmpty(RemotePlayerPuppet.CurrentScene) ? "-" : RemotePlayerPuppet.CurrentScene;
+                string pScene = string.IsNullOrEmpty(RemotePlayerPuppet.CurrentScene) ? "-" : FormatSceneDisplay(RemotePlayerPuppet.CurrentScene);
                 string held = PlayerSync.GetHeldStateLabel(RemotePlayerPuppet.CurrentHeldState);
                 string distText = "-";
                 if (RemotePlayerPuppet.HasPose && Player.instance != null &&

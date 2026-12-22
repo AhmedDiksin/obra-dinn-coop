@@ -200,6 +200,23 @@ namespace ObraDinnCoop.Sync
             }
         }
 
+        private static string FormatSceneToast(string target)
+        {
+            if (string.IsNullOrEmpty(target) || target == ExploringToken || target == "Ship")
+            {
+                return "Ship";
+            }
+            if (target == "Office")
+            {
+                return "Office";
+            }
+            if (target.StartsWith("d0", StringComparison.Ordinal))
+            {
+                return "a memory";
+            }
+            return "scene";
+        }
+
         private static string GetActiveSceneName()
         {
             try
@@ -268,8 +285,7 @@ namespace ObraDinnCoop.Sync
             }
 
             _lastLoadIssuedAt = now;
-            string toastTarget = cmd.Target == ExploringToken ? "Ship" : cmd.Target;
-            EmitToast("Entering " + toastTarget + "...");
+            EmitToast("Entering " + FormatSceneToast(cmd.Target) + "...");
 
             FlightRecorder.Record("memory.transition.exec", new Dictionary<string, object>
             {
@@ -809,7 +825,7 @@ namespace ObraDinnCoop.Sync
             });
 
             BroadcastSceneTransitionCommand(target, fast);
-            EmitToast("Partner requested: " + (target == ExploringToken ? "Ship" : target));
+            EmitToast("Partner requested: " + FormatSceneToast(target));
             ExecuteLocalSceneLoad(target);
         }
 
@@ -914,12 +930,12 @@ namespace ObraDinnCoop.Sync
             if (phase == GhostPhaseStart)
             {
                 _activeGhostRevealMomentId = momentId ?? string.Empty;
-                EmitToast("Ghost trail active: " + (momentId ?? string.Empty));
+                EmitToast("Ghost trail active...");
             }
             else if (phase == GhostPhaseComplete)
             {
                 CompleteGhostRevealLocally(momentId, false);
-                EmitToast("Ghost trail revealed: " + (momentId ?? string.Empty));
+                EmitToast("Ghost trail revealed.");
             }
         }
 
@@ -1165,10 +1181,59 @@ namespace ObraDinnCoop.Sync
 
             CoopBridgeServer.Register("memory.exit", delegate(Dictionary<string, object> p)
             {
+                bool completeVisit = global::ObraDinnCoop.Bridge.SimpleJson.GetBool(p, "completeVisit", false);
+                string completedId = string.Empty;
+                if (completeVisit)
+                {
+                    MomentLogic ml = UnityEngine.Object.FindObjectOfType<MomentLogic>();
+                    if (ml != null && !ml.isFinal && !string.IsNullOrEmpty(ml.id) && SaveData.it != null)
+                    {
+                        completedId = ml.id;
+                        try
+                        {
+                            MethodInfo addVisitMi = typeof(MomentLogic).GetMethod("AddVisitCountToSaveData", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                            if (addVisitMi != null)
+                            {
+                                addVisitMi.Invoke(ml, null);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Plugin.LogWarning("memory.exit AddVisitCountToSaveData: " + ex.Message);
+                        }
+                        SaveData.MomentData md = SaveData.it.moment[ml.id];
+                        if (md != null)
+                        {
+                            if (md.visitCount <= 0) md.visitCount = 1;
+                            md.revealedPageInBook = true;
+                        }
+                        if (SaveData.it.general != null)
+                        {
+                            SaveData.it.general.lastVisitedMomentId = ml.id;
+                        }
+                        try
+                        {
+                            if (Story.it != null)
+                            {
+                                Story.Moment sm = Story.it.GetMoment(ml.id);
+                                if (sm != null)
+                                {
+                                    SaveData.it.UpdateZoneCompletion(sm.zone);
+                                }
+                            }
+                        }
+                        catch
+                        {
+                        }
+                        BroadcastMomentVisitUpdate(ml.id);
+                    }
+                }
                 BookSync.ForceCloseBookForSceneChange();
                 Game.LoadExploringScene();
                 Dictionary<string, object> res = new Dictionary<string, object>();
                 res["requested"] = true;
+                res["completedVisit"] = completeVisit;
+                res["completedMomentId"] = completedId;
                 res["isHost"] = SessionManager.IsHost;
                 res["connected"] = SessionManager.IsConnected;
                 return res;
@@ -1200,7 +1265,7 @@ namespace ObraDinnCoop.Sync
                 if (SessionManager.IsHost)
                 {
                     BroadcastSceneTransitionCommand(momentId, true);
-                    EmitToast("Entering " + momentId + "...");
+                    EmitToast("Entering " + FormatSceneToast(momentId) + "...");
                     BookSync.ForceCloseBookForSceneChange();
                     _lastLoadIssuedAt = Time.realtimeSinceStartup;
                     return true;
@@ -1305,7 +1370,7 @@ namespace ObraDinnCoop.Sync
                 }
                 string id = corpseBox.visitMomentId ?? string.Empty;
                 _pendingPullCorpseMomentId = id;
-                EmitToast("Pulling corpse: " + id);
+                EmitToast("Activating pocket watch...");
                 FlightRecorder.Record("memory.pull.started", new Dictionary<string, object> { { "momentId", id } });
             }
         }
@@ -1320,7 +1385,7 @@ namespace ObraDinnCoop.Sync
                     return;
                 }
                 string id = corpseBox.visitMomentId ?? string.Empty;
-                EmitToast("Entering linked memory: " + id);
+                EmitToast("Entering linked memory...");
                 FlightRecorder.Record("memory.inception.started", new Dictionary<string, object> { { "momentId", id } });
             }
         }

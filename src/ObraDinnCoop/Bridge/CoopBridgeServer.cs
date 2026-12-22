@@ -646,8 +646,11 @@ namespace ObraDinnCoop.Bridge
 
             Register("player.listInteractables", delegate(Dictionary<string, object> p)
             {
+                bool includeInactive = SimpleJson.GetBool(p, "includeInactive", false);
                 List<object> props = new List<object>();
                 List<object> corpses = new List<object>();
+                List<object> pickups = new List<object>();
+                List<object> watchBoxes = new List<object>();
                 Player pl = Player.instance;
                 if (pl != null)
                 {
@@ -657,17 +660,61 @@ namespace ObraDinnCoop.Bridge
                         for (int i = 0; i < pl.hand.allPropsInLevel.Count; i++)
                         {
                             Prop prop = pl.hand.allPropsInLevel[i];
-                            if (prop == null || !prop.isActiveAndEnabled) continue;
+                            if (prop == null) continue;
+                            if (!includeInactive && !prop.isActiveAndEnabled) continue;
                             Vector3 pos = prop.grip != null ? prop.grip.position : prop.transform.position;
                             Dictionary<string, object> item = new Dictionary<string, object>();
                             item["name"] = prop.name;
                             item["path"] = Util.GetObjectPath(prop.gameObject);
                             item["canUse"] = prop.canUse;
+                            item["active"] = prop.isActiveAndEnabled;
                             item["distance"] = Math.Round(Vector3.Distance(foot, pos), 3);
                             item["x"] = Math.Round(pos.x, 3);
                             item["y"] = Math.Round(pos.y, 3);
                             item["z"] = Math.Round(pos.z, 3);
                             props.Add(item);
+                        }
+                    }
+
+                    if (includeInactive)
+                    {
+                        PropPickup[] foundPickups = Resources.FindObjectsOfTypeAll<PropPickup>();
+                        if (foundPickups != null)
+                        {
+                            for (int i = 0; i < foundPickups.Length; i++)
+                            {
+                                PropPickup pp = foundPickups[i];
+                                if (pp == null || pp.gameObject == null || !pp.gameObject.scene.IsValid()) continue;
+                                Vector3 pos = pp.transform.position;
+                                Dictionary<string, object> item = new Dictionary<string, object>();
+                                item["inventoryId"] = pp.inventoryId ?? string.Empty;
+                                item["takenAnimState"] = pp.takenAnimState ?? string.Empty;
+                                item["path"] = Util.GetObjectPath(pp.gameObject);
+                                item["active"] = pp.gameObject.activeInHierarchy;
+                                item["x"] = Math.Round(pos.x, 3);
+                                item["y"] = Math.Round(pos.y, 3);
+                                item["z"] = Math.Round(pos.z, 3);
+                                pickups.Add(item);
+                            }
+                        }
+
+                        WatchBox[] foundBoxes = Resources.FindObjectsOfTypeAll<WatchBox>();
+                        if (foundBoxes != null)
+                        {
+                            for (int i = 0; i < foundBoxes.Length; i++)
+                            {
+                                WatchBox wb = foundBoxes[i];
+                                if (wb == null || wb.gameObject == null || !wb.gameObject.scene.IsValid()) continue;
+                                Vector3 pos = wb.transform.position;
+                                Dictionary<string, object> item = new Dictionary<string, object>();
+                                item["name"] = wb.name;
+                                item["path"] = Util.GetObjectPath(wb.gameObject);
+                                item["active"] = wb.gameObject.activeInHierarchy;
+                                item["x"] = Math.Round(pos.x, 3);
+                                item["y"] = Math.Round(pos.y, 3);
+                                item["z"] = Math.Round(pos.z, 3);
+                                watchBoxes.Add(item);
+                            }
                         }
                     }
 
@@ -677,7 +724,7 @@ namespace ObraDinnCoop.Bridge
                         for (int i = 0; i < boxes.Count; i++)
                         {
                             CorpseBox cb = boxes[i];
-                            if (cb == null || !cb.gameObject.activeInHierarchy) continue;
+                            if (cb == null || (!includeInactive && !cb.gameObject.activeInHierarchy)) continue;
                             Vector3 c = cb.worldBounds.center;
                             Dictionary<string, object> item = new Dictionary<string, object>();
                             item["visitMomentId"] = cb.visitMomentId;
@@ -685,6 +732,7 @@ namespace ObraDinnCoop.Bridge
                             item["alreadyUnlocked"] = cb.alreadyUnlocked;
                             item["alreadyVisited"] = cb.alreadyVisited;
                             item["inceptive"] = cb.inceptive;
+                            item["active"] = cb.gameObject.activeInHierarchy;
                             item["distance"] = Math.Round(Vector3.Distance(foot, c), 3);
                             item["x"] = Math.Round(c.x, 3);
                             item["y"] = Math.Round(c.y, 3);
@@ -697,6 +745,11 @@ namespace ObraDinnCoop.Bridge
                 Dictionary<string, object> res = new Dictionary<string, object>();
                 res["props"] = props;
                 res["corpses"] = corpses;
+                if (includeInactive)
+                {
+                    res["pickups"] = pickups;
+                    res["watchBoxes"] = watchBoxes;
+                }
                 return res;
             });
 

@@ -166,6 +166,10 @@ namespace ObraDinnCoop.Sync
                 {
                     throw new InvalidOperationException("Prop not found: " + query);
                 }
+                if (!found.isActiveAndEnabled)
+                {
+                    throw new InvalidOperationException("Prop is inactive: " + Util.GetObjectPath(found.gameObject));
+                }
 
                 if (warp)
                 {
@@ -193,6 +197,143 @@ namespace ObraDinnCoop.Sync
                 res["name"] = found.name;
                 res["path"] = foundPath;
                 res["warped"] = warp;
+                return res;
+            });
+
+            CoopBridgeServer.Register("world.inspectWatchBox", delegate(Dictionary<string, object> p)
+            {
+                Dictionary<string, object> d = new Dictionary<string, object>();
+                WatchBox wb = UnityEngine.Object.FindObjectOfType<WatchBox>();
+                d["foundWatchBox"] = wb != null;
+                if (wb != null)
+                {
+                    d["path"] = Util.GetObjectPath(wb.gameObject);
+                    d["active"] = wb.gameObject.activeInHierarchy;
+                    Prop pr = wb.GetComponent<Prop>();
+                    if (pr != null)
+                    {
+                        d["hasCannedAnim"] = pr.cannedAnim != null;
+                        d["cannedPlaying"] = pr.cannedAnim != null && pr.cannedAnim.isPlaying;
+                        d["boolParam"] = pr.useInfo != null ? (pr.useInfo.boolParameterName ?? string.Empty) : string.Empty;
+                        d["moveInto"] = pr.useInfo != null && pr.useInfo.moveIntoPosition;
+                        if (pr.animator != null)
+                        {
+                            AnimatorStateInfo st = pr.animator.GetCurrentAnimatorStateInfo(0);
+                            d["animTime"] = Math.Round(st.normalizedTime, 3);
+                            d["animLen"] = Math.Round(st.length, 3);
+                            d["isOpenState"] = st.IsName("Open");
+                            d["isIdleState"] = st.IsName("Idle");
+                            if (pr.useInfo != null && !string.IsNullOrEmpty(pr.useInfo.boolParameterName))
+                            {
+                                d["animBool"] = pr.animator.GetBool(pr.useInfo.boolParameterName);
+                            }
+                        }
+                    }
+                    PropPickup pp = wb.GetComponent<PropPickup>();
+                    if (pp != null)
+                    {
+                        d["pickupInvId"] = pp.inventoryId ?? string.Empty;
+                        d["pickupTakenState"] = pp.takenAnimState ?? string.Empty;
+                        FieldInfo takenFi = typeof(PropPickup).GetField("taken", BindingFlags.Instance | BindingFlags.NonPublic);
+                        if (takenFi != null) d["pickupTaken"] = takenFi.GetValue(pp);
+                    }
+                }
+                Player pl = Player.instance;
+                if (pl != null)
+                {
+                    Propmaster pm = pl.GetComponent<Propmaster>();
+                    if (pm != null)
+                    {
+                        FieldInfo stFi = typeof(Propmaster).GetField("state", BindingFlags.Instance | BindingFlags.NonPublic);
+                        if (stFi != null) d["pmState"] = stFi.GetValue(pm).ToString();
+                        FieldInfo propFi = typeof(Propmaster).GetField("prop", BindingFlags.Instance | BindingFlags.NonPublic);
+                        if (propFi != null)
+                        {
+                            Prop curP = propFi.GetValue(pm) as Prop;
+                            d["pmProp"] = curP != null ? curP.name : string.Empty;
+                        }
+                    }
+                }
+                return d;
+            });
+
+            CoopBridgeServer.Register("world.inspectQuest", delegate(Dictionary<string, object> p)
+            {
+                string qid = global::ObraDinnCoop.Bridge.SimpleJson.GetString(p, "id", string.Empty);
+                Quest[] quests = UnityEngine.Object.FindObjectsOfType<Quest>();
+                List<object> list = new List<object>();
+                if (quests != null)
+                {
+                    for (int i = 0; i < quests.Length; i++)
+                    {
+                        Quest q = quests[i];
+                        if (q == null) continue;
+                        if (!string.IsNullOrEmpty(qid) && !string.Equals(q.id, qid, StringComparison.OrdinalIgnoreCase)) continue;
+                        Dictionary<string, object> qd = new Dictionary<string, object>();
+                        qd["id"] = q.id ?? string.Empty;
+                        List<object> atoms = new List<object>();
+                        if (q.atoms != null)
+                        {
+                            for (int j = 0; j < q.atoms.Count; j++)
+                            {
+                                QuestAtom a = q.atoms[j];
+                                if (a == null) continue;
+                                Dictionary<string, object> ad = new Dictionary<string, object>();
+                                ad["id"] = a.id ?? string.Empty;
+                                ad["running"] = a.running;
+                                List<object> conds = new List<object>();
+                                if (a.conditions != null)
+                                {
+                                    for (int k = 0; k < a.conditions.Count; k++)
+                                    {
+                                        QuestAtom.Condition c = a.conditions[k];
+                                        if (c == null) continue;
+                                        Dictionary<string, object> cd = new Dictionary<string, object>();
+                                        cd["kind"] = c.kind.ToString();
+                                        cd["name"] = c.name ?? string.Empty;
+                                        cd["time"] = Math.Round(c.time, 2);
+                                        cd["statValue"] = c.statValue;
+                                        if (c.trigger != null)
+                                        {
+                                            Vector3 tp = c.trigger.transform.position;
+                                            cd["triggerPos"] = Math.Round(tp.x, 2) + "," + Math.Round(tp.y, 2) + "," + Math.Round(tp.z, 2);
+                                        }
+                                        if (c.lookAt != null)
+                                        {
+                                            Vector3 lp = c.lookAt.transform.position;
+                                            cd["lookAtPos"] = Math.Round(lp.x, 2) + "," + Math.Round(lp.y, 2) + "," + Math.Round(lp.z, 2);
+                                        }
+                                        conds.Add(cd);
+                                    }
+                                }
+                                ad["conditions"] = conds;
+                                List<object> acts = new List<object>();
+                                if (a.actions != null)
+                                {
+                                    for (int k = 0; k < a.actions.Count; k++)
+                                    {
+                                        QuestAtom.Action act = a.actions[k];
+                                        if (act == null) continue;
+                                        Dictionary<string, object> acd = new Dictionary<string, object>();
+                                        acd["kind"] = act.kind.ToString();
+                                        acd["name"] = act.name ?? string.Empty;
+                                        if (act.otherGo != null)
+                                        {
+                                            acd["otherGo"] = Util.GetObjectPath(act.otherGo);
+                                        }
+                                        acts.Add(acd);
+                                    }
+                                }
+                                ad["actions"] = acts;
+                                atoms.Add(ad);
+                            }
+                        }
+                        qd["atoms"] = atoms;
+                        list.Add(qd);
+                    }
+                }
+                Dictionary<string, object> res = new Dictionary<string, object>();
+                res["quests"] = list;
                 return res;
             });
         }
@@ -422,14 +563,37 @@ namespace ObraDinnCoop.Sync
 
             if (applied)
             {
-                string shortName = objectPath;
-                int slash = shortName.LastIndexOf('/');
-                if (slash >= 0 && slash < shortName.Length - 1)
-                {
-                    shortName = shortName.Substring(slash + 1);
-                }
-                EmitToast("Partner used: " + shortName);
+                EmitToast("Partner interacted with " + FormatFriendlyPropName(objectPath));
             }
+        }
+
+        private static string FormatFriendlyPropName(string objectPath)
+        {
+            if (string.IsNullOrEmpty(objectPath))
+            {
+                return "an object";
+            }
+            string raw = objectPath;
+            int pipe = raw.LastIndexOf('|');
+            if (pipe >= 0 && pipe < raw.Length - 1)
+            {
+                raw = raw.Substring(pipe + 1);
+            }
+            int slash = raw.LastIndexOf('/');
+            if (slash >= 0 && slash < raw.Length - 1)
+            {
+                raw = raw.Substring(slash + 1);
+            }
+            string lower = raw.ToLowerInvariant();
+            if (lower.Contains("watchbox")) return "Watch Box";
+            if (lower.Contains("door")) return "a door";
+            if (lower.Contains("gate")) return "a gate";
+            if (lower.Contains("grate")) return "a grate";
+            if (lower.Contains("hatch")) return "a hatch";
+            if (lower.Contains("drawer")) return "a drawer";
+            if (lower.Contains("lantern")) return "a lantern";
+            if (lower.Contains("chest") || lower.Contains("trunk")) return "a trunk";
+            return "an object";
         }
 
         private static bool ApplyPropStateInCurrentScene(string objectPath, string boolParam, bool boolValue, bool used)
@@ -827,7 +991,52 @@ namespace ObraDinnCoop.Sync
                 {
                     return;
                 }
-                BroadcastPropUpdate(prop_, true, true);
+                // Read actual animator bool state instead of hardcoding true prematurely
+                // (Propmaster may still be in MovingIntoPosition before toggling the prop).
+                bool boolVal = false;
+                string boolParam = (prop_.useInfo != null && prop_.useInfo.boolParameterName != null)
+                    ? prop_.useInfo.boolParameterName
+                    : string.Empty;
+                if (prop_.animator != null && !string.IsNullOrEmpty(boolParam) && HasAnimatorBoolParameter(prop_.animator, boolParam))
+                {
+                    try { boolVal = prop_.animator.GetBool(boolParam); } catch { }
+                }
+                bool used = false;
+                try
+                {
+                    if (!_propUsedFieldResolved)
+                    {
+                        _propUsedField = typeof(Prop).GetField("used", BindingFlags.Instance | BindingFlags.NonPublic);
+                        _propUsedFieldResolved = true;
+                    }
+                    if (_propUsedField != null)
+                    {
+                        used = (bool)_propUsedField.GetValue(prop_);
+                    }
+                }
+                catch { }
+                BroadcastPropUpdate(prop_, boolVal, used);
+            }
+        }
+
+        [HarmonyPatch(typeof(Prop), "SetUsed")]
+        private static class PatchPropSetUsed
+        {
+            private static void Postfix(Prop __instance)
+            {
+                if (IsDropped || !SessionManager.IsConnected || ApplyGuard.IsActive || __instance == null)
+                {
+                    return;
+                }
+                bool boolVal = false;
+                string boolParam = (__instance.useInfo != null && __instance.useInfo.boolParameterName != null)
+                    ? __instance.useInfo.boolParameterName
+                    : string.Empty;
+                if (__instance.animator != null && !string.IsNullOrEmpty(boolParam) && HasAnimatorBoolParameter(__instance.animator, boolParam))
+                {
+                    try { boolVal = __instance.animator.GetBool(boolParam); } catch { }
+                }
+                BroadcastPropUpdate(__instance, boolVal, true);
             }
         }
 
