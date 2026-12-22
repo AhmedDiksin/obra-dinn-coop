@@ -1,0 +1,25 @@
+# Private / local workspace (game copies, decomp, logs, credentials)
+local/
+
+# Build outputs and binaries
+bin/
+obj/
+build/
+dist/
+*.dll
+*.exe
+*.pdb
+*.mdb
+*.zip
+*.rar
+
+# Python caches
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Logs, media, and flight recorder traces
+*.log
+*.png
+*.mp4
+*.cofr
