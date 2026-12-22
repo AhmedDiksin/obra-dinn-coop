@@ -51,6 +51,7 @@ namespace ObraDinnCoop.Sync
         private static float _pendingGuestOffsetDeadline;
         private static bool _pendingGuestShipJoinSync;
         private static float _pendingGuestShipJoinDeadline;
+        private static bool _didInitialShipJoinSync;
 
         // Cached reflection fields for private game internals.
         private static bool _reflectionResolved;
@@ -122,10 +123,10 @@ namespace ObraDinnCoop.Sync
                 }
             }
 
-            // One-shot Guest Ship spawn sync when joining a Host who is already aboard on deck.
+            // One-shot Guest Ship spawn sync ONLY on initial rowboat join when Host is already aboard on deck.
             if (_pendingGuestShipJoinSync)
             {
-                if (SessionManager.IsHost || !SessionManager.IsConnected || now >= _pendingGuestShipJoinDeadline)
+                if (SessionManager.IsHost || !SessionManager.IsConnected || _didInitialShipJoinSync || now >= _pendingGuestShipJoinDeadline)
                 {
                     _pendingGuestShipJoinSync = false;
                 }
@@ -148,6 +149,7 @@ namespace ObraDinnCoop.Sync
                             ApplyGuestShipJoinDeckSpawn(Player.instance, hostPos, RemotePlayerPuppet.CurrentYaw);
                         }
                         _pendingGuestShipJoinSync = false;
+                        _didInitialShipJoinSync = true;
                     }
                 }
             }
@@ -174,6 +176,7 @@ namespace ObraDinnCoop.Sync
             _pendingGuestOffsetScene = string.Empty;
             _pendingGuestShipJoinSync = false;
             _pendingGuestShipJoinDeadline = 0f;
+            _didInitialShipJoinSync = false;
             _lastTransitionToastKey = string.Empty;
             _lastTransitionToastAt = -100f;
             _lastSentRequestTarget = string.Empty;
@@ -195,6 +198,7 @@ namespace ObraDinnCoop.Sync
             _pendingGuestOffsetScene = string.Empty;
             _pendingGuestShipJoinSync = false;
             _pendingGuestShipJoinDeadline = 0f;
+            _didInitialShipJoinSync = false;
             _lastTransitionToastKey = string.Empty;
             _lastTransitionToastAt = -100f;
             _lastSentRequestTarget = string.Empty;
@@ -395,9 +399,19 @@ namespace ObraDinnCoop.Sync
                 || (TargetsMatch(_lastLocalInitiatedTarget, cmd.Target) && (now - _lastLocalInitiatedAt) < 4.0f);
             if (!cmd.Silent)
             {
-                if (localInitiated)
+                // Host handling a queued remote request broadcasts + shows "Partner requested".
+                if (SessionManager.IsHost && !cmd.InitiatorIsHost)
                 {
-                    EmitTransitionToast("enter:" + friendly, "Entering " + friendly + "...");
+                    BroadcastSceneTransitionCommand(cmd.Target, cmd.Fast, false);
+                    EmitTransitionToast("req:" + friendly, "Partner requested: " + friendly);
+                }
+                else if (localInitiated)
+                {
+                    // Guest already emitted "Entering ..." when sending SceneTransitionRequest.
+                    if (SessionManager.IsHost || cmd.InitiatorIsHost)
+                    {
+                        EmitTransitionToast("enter:" + friendly, "Entering " + friendly + "...");
+                    }
                 }
                 else
                 {
@@ -418,20 +432,10 @@ namespace ObraDinnCoop.Sync
             {
                 if (cmd.Target == ExploringToken)
                 {
-                    if (!SessionManager.IsHost)
-                    {
-                        _pendingGuestShipJoinSync = true;
-                        _pendingGuestShipJoinDeadline = Time.realtimeSinceStartup + 10f;
-                    }
                     Game.LoadExploringScene();
                 }
                 else if (cmd.Target == "Ship")
                 {
-                    if (!SessionManager.IsHost)
-                    {
-                        _pendingGuestShipJoinSync = true;
-                        _pendingGuestShipJoinDeadline = Time.realtimeSinceStartup + 10f;
-                    }
                     Game.LoadStartingShip();
                 }
                 else if (cmd.Target == "Office")
@@ -477,10 +481,14 @@ namespace ObraDinnCoop.Sync
 
                 Vector3[] candidates = new Vector3[]
                 {
-                    foot + right * 0.85f,
-                    foot - right * 0.85f,
-                    foot + back * 0.85f,
-                    foot + (right * 0.6f + back * 0.6f)
+                    foot + right * 1.35f,
+                    foot - right * 1.35f,
+                    foot + back * 1.35f,
+                    foot + (right * 0.95f + back * 0.95f),
+                    foot + right * 1.15f,
+                    foot - right * 1.15f,
+                    foot + back * 1.15f,
+                    foot + right * 0.85f
                 };
 
                 int lPlayer = LayerMask.NameToLayer("Player");
@@ -549,12 +557,16 @@ namespace ObraDinnCoop.Sync
 
                 Vector3[] offsets = new Vector3[]
                 {
+                    right * 1.35f,
+                    -right * 1.35f,
+                    -forward * 1.35f,
+                    forward * 1.35f,
+                    right * 1.15f,
+                    -right * 1.15f,
                     right * 0.85f,
-                    -right * 0.85f,
-                    -forward * 0.85f,
-                    forward * 0.85f
+                    -right * 0.85f
                 };
-                string[] labels = new string[] { "right", "left", "back", "forward" };
+                string[] labels = new string[] { "right_1.35", "left_1.35", "back_1.35", "forward_1.35", "right_1.15", "left_1.15", "right_0.85", "left_0.85" };
 
                 int lPlayer = LayerMask.NameToLayer("Player");
                 int lCrew = LayerMask.NameToLayer("Crew");
@@ -1199,6 +1211,28 @@ namespace ObraDinnCoop.Sync
                 return;
             }
 
+            bool blackingOut = false;
+            try
+            {
+                blackingOut = Monitor.blackingOut;
+            }
+            catch
+            {
+                blackingOut = false;
+            }
+            if (blackingOut || (now - _lastLoadIssuedAt) < LoadGuardSeconds)
+            {
+                PendingTransition queued = new PendingTransition();
+                queued.Epoch = SessionManager.TransitionEpoch;
+                queued.Target = target;
+                queued.Fast = fast;
+                queued.InitiatorIsHost = false;
+                queued.Silent = false;
+                queued.ApplySnapshot = false;
+                _pendingTransition = queued;
+                return;
+            }
+
             string friendly = FormatSceneToast(target);
             BroadcastSceneTransitionCommand(target, fast, false);
             EmitTransitionToast("req:" + friendly, "Partner requested: " + friendly);
@@ -1335,7 +1369,7 @@ namespace ObraDinnCoop.Sync
                 return;
             }
 
-            if (target == "Ship")
+            if (target == "Ship" && !_didInitialShipJoinSync)
             {
                 _pendingGuestShipJoinSync = true;
                 _pendingGuestShipJoinDeadline = Time.realtimeSinceStartup + 10f;
@@ -1798,9 +1832,20 @@ namespace ObraDinnCoop.Sync
         [HarmonyPatch(typeof(MomentLogic), "AddVisitCountToSaveData")]
         private static class Patch_AddVisitCountToSaveData
         {
+            private static bool Prefix()
+            {
+                // Host-authoritative visitCount prevents double-incrementing (0 -> 1 -> 2)
+                // when both peers exit the same co-op memory together.
+                if (ApplyGuard.IsActive || !IsSyncActive())
+                {
+                    return true;
+                }
+                return SessionManager.IsHost;
+            }
+
             private static void Postfix(MomentLogic __instance)
             {
-                if (ApplyGuard.IsActive || !IsSyncActive() || __instance == null)
+                if (ApplyGuard.IsActive || !IsSyncActive() || !SessionManager.IsHost || __instance == null)
                 {
                     return;
                 }

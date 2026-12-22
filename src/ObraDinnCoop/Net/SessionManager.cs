@@ -40,6 +40,7 @@ namespace ObraDinnCoop.Net
         private static byte _localPlayerId = 1;
         private static byte _peerPlayerId;
         private static string _peerNick = string.Empty;
+        private static IPEndPoint _activePeerEndPoint;
         private static uint _transitionEpoch;
         private static uint _fateRevision;
         private static double _lastHelloSentAt;
@@ -162,6 +163,7 @@ namespace ObraDinnCoop.Net
             _state = SessionState.Disconnected;
             _peerNick = string.Empty;
             _peerPlayerId = 0;
+            _activePeerEndPoint = null;
             SaveIsolation.IsGuestConnected = false;
             FlightRecorder.SetRole("solo");
 
@@ -203,6 +205,11 @@ namespace ObraDinnCoop.Net
             IPEndPoint timedOut;
             while (transport.TryDequeueTimeout(out timedOut))
             {
+                if (IsHost && _activePeerEndPoint != null && timedOut != null && !timedOut.Equals(_activePeerEndPoint))
+                {
+                    Plugin.LogInfo("Ignoring stale timeout from previous peer endpoint: " + timedOut);
+                    continue;
+                }
                 Plugin.LogWarning("Peer timed out: " + timedOut);
                 FlightRecorder.Record("coop.timeout", new Dictionary<string, object> { { "peer", timedOut.ToString() } });
                 if (_state == SessionState.Connected)
@@ -210,6 +217,7 @@ namespace ObraDinnCoop.Net
                     string oldNick = _peerNick;
                     _peerNick = string.Empty;
                     _peerPlayerId = 0;
+                    _activePeerEndPoint = null;
                     _state = IsHost ? SessionState.Hosting : SessionState.Disconnected;
                     if (!IsHost)
                     {
@@ -321,7 +329,7 @@ namespace ObraDinnCoop.Net
                             HandleWelcome(br);
                             return;
                         case MsgType.Disconnect:
-                            HandleDisconnect();
+                            HandleDisconnect(pkt.RemoteEndPoint);
                             return;
                         case MsgType.ChatMessage:
                             HandleChat(br);
@@ -391,6 +399,7 @@ namespace ObraDinnCoop.Net
             {
                 _peerPlayerId = assignedId;
                 _peerNick = string.IsNullOrEmpty(clientNick) ? "Guest" : clientNick;
+                _activePeerEndPoint = remote;
                 _state = SessionState.Connected;
 
                 Dictionary<string, object> info = new Dictionary<string, object>();
@@ -450,11 +459,17 @@ namespace ObraDinnCoop.Net
             }
         }
 
-        private static void HandleDisconnect()
+        private static void HandleDisconnect(IPEndPoint remote)
         {
+            if (IsHost && _activePeerEndPoint != null && remote != null && !remote.Equals(_activePeerEndPoint))
+            {
+                Plugin.LogInfo("Ignoring stale disconnect from previous peer endpoint: " + remote);
+                return;
+            }
             string oldPeer = _peerNick;
             _peerNick = string.Empty;
             _peerPlayerId = 0;
+            _activePeerEndPoint = null;
             bool wasHost = IsHost;
             if (wasHost)
             {

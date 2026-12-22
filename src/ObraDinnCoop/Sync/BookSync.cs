@@ -34,6 +34,8 @@ namespace ObraDinnCoop.Sync
         private static float _remoteRevealReadyAt = -100f;
         private static string _pendingRevealPageMomentId = string.Empty;
         private static string _pendingRevealChartDisasterId = string.Empty;
+        private static readonly HashSet<string> _completedRevealMoments = new HashSet<string>(StringComparer.Ordinal);
+        private static readonly List<KeyValuePair<byte, string>> _deferredRemoteReveals = new List<KeyValuePair<byte, string>>();
         private static float _lastPartnerFateToastAt = -100f;
         private static ExitPortal _deferredOpenPortal;
 
@@ -140,6 +142,8 @@ namespace ObraDinnCoop.Sync
             _shadowFaces.Clear();
             _shadowSaveInstance = null;
 
+            _completedRevealMoments.Clear();
+            _deferredRemoteReveals.Clear();
             SessionManager.OnMessageReceived -= HandleMessage;
             SessionManager.OnSnapshotApplied -= HandleSnapshotApplied;
             SessionManager.OnPeerDisconnected -= HandlePeerDisconnected;
@@ -148,6 +152,7 @@ namespace ObraDinnCoop.Sync
 
         private static void HandlePeerDisconnected()
         {
+            _completedRevealMoments.Clear();
             ResetRevealBarrier(true);
         }
 
@@ -194,6 +199,7 @@ namespace ObraDinnCoop.Sync
             _revealBarrierWaitStartTime = now;
             _revealBarrierToastShown = false;
             _deferredOpenPortal = null;
+            _completedRevealMoments.Add(momentId);
 
             if (partnerAlreadyReady)
             {
@@ -209,6 +215,42 @@ namespace ObraDinnCoop.Sync
 
         private static void TickRevealBarrier()
         {
+            string activeScene = GetActiveSceneName();
+
+            // Flush any remote reveals deferred while waiting for our own RevealNewPages to start
+            // if we have already exited that memory without running RevealNewPages.
+            if (_deferredRemoteReveals.Count > 0 && !_revealBarrierActive && !string.IsNullOrEmpty(activeScene))
+            {
+                bool stillInSameMemory = false;
+                for (int i = 0; i < _deferredRemoteReveals.Count; i++)
+                {
+                    string rid = _deferredRemoteReveals[i].Value;
+                    byte rk = _deferredRemoteReveals[i].Key;
+                    if (rk == RevealKindPage && string.Equals(rid, activeScene, StringComparison.Ordinal))
+                    {
+                        stillInSameMemory = true;
+                        break;
+                    }
+                    if (rk == RevealKindChart && activeScene.StartsWith("d0", StringComparison.Ordinal) && Story.it != null)
+                    {
+                        try
+                        {
+                            Story.Moment sm = Story.it.GetMoment(activeScene);
+                            if (sm != null && sm.disaster != null && string.Equals(sm.disaster.id, rid, StringComparison.Ordinal))
+                            {
+                                stillInSameMemory = true;
+                                break;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                if (!stillInSameMemory)
+                {
+                    FlushDeferredRemoteReveals();
+                }
+            }
+
             if (!_revealBarrierActive)
             {
                 return;
@@ -220,7 +262,6 @@ namespace ObraDinnCoop.Sync
                 return;
             }
 
-            string activeScene = GetActiveSceneName();
             if (!string.IsNullOrEmpty(activeScene) && !string.Equals(activeScene, _revealBarrierMomentId, StringComparison.Ordinal))
             {
                 ResetRevealBarrier(false);
@@ -243,6 +284,7 @@ namespace ObraDinnCoop.Sync
                 {
                     _revealBarrierLocalReady = true;
                     _revealBarrierWaitStartTime = now;
+                    FlushDeferredRemoteReveals();
                     FlushPendingRevealBroadcasts();
                     SendBookRevealReady(_revealBarrierMomentId);
                     FlightRecorder.Record("book.reveal.local_ready", new Dictionary<string, object>
@@ -320,9 +362,72 @@ namespace ObraDinnCoop.Sync
             }
         }
 
+        private static void FlushDeferredRemoteReveals()
+        {
+            if (_deferredRemoteReveals.Count == 0 || SaveData.it == null)
+            {
+                return;
+            }
+            List<KeyValuePair<byte, string>> pending = new List<KeyValuePair<byte, string>>(_deferredRemoteReveals);
+            _deferredRemoteReveals.Clear();
+            using (ApplyGuard.Enter())
+            {
+                for (int i = 0; i < pending.Count; i++)
+                {
+                    ApplyBookRevealToSave(pending[i].Key, pending[i].Value);
+                }
+            }
+        }
+
+        private static void ApplyBookRevealToSave(byte kind, string id)
+        {
+            if (SaveData.it == null || string.IsNullOrEmpty(id))
+            {
+                return;
+            }
+            if (kind == RevealKindPage)
+            {
+                SaveData.MomentData md = SaveData.it.moment[id];
+                if (md != null)
+                {
+                    md.revealedPageInBook = true;
+                }
+                if (Story.it != null)
+                {
+                    Story.Moment moment = Story.it.GetMoment(id);
+                    if (moment != null && moment.disaster != null)
+                    {
+                        SaveData.DisasterData dd = SaveData.it.disaster[moment.disaster.id];
+                        if (dd != null)
+                        {
+                            dd.revealedChartInBook = true;
+                        }
+                    }
+                }
+            }
+            else if (kind == RevealKindChart)
+            {
+                SaveData.DisasterData dd = SaveData.it.disaster[id];
+                if (dd != null)
+                {
+                    dd.revealedChartInBook = true;
+                }
+            }
+            else if (kind == RevealKindChapter)
+            {
+                SaveData.DisasterData dd = SaveData.it.disaster[id];
+                if (dd != null)
+                {
+                    dd.revealedChartInBook = true;
+                    dd.revealedDisappearancesInBook = true;
+                }
+            }
+        }
+
         private static void ResetRevealBarrier(bool openDeferredPortal)
         {
             FlushPendingRevealBroadcasts();
+            FlushDeferredRemoteReveals();
             ExitPortal portal = _deferredOpenPortal;
             _deferredOpenPortal = null;
             _revealBarrierActive = false;
@@ -1032,6 +1137,12 @@ namespace ObraDinnCoop.Sync
                     modifiedMap[fe.Id] = updated;
                 }
 
+                if (modifiedMap.Count == 0)
+                {
+                    // Pure no-op or rejected overwrite on locked face — skip validation, save, refresh & broadcast.
+                    return;
+                }
+
                 newlyLockedIds = ValidateAndLockFatesHeadless(recentlyEditedFaceId, true);
                 for (int i = 0; i < newlyLockedIds.Count; i++)
                 {
@@ -1227,45 +1338,41 @@ namespace ObraDinnCoop.Sync
                 return;
             }
 
+            // If partner finished >21s ahead while we are still inside the exact same memory
+            // and have NOT started our own RevealNewPages yet, defer mutating SaveData until
+            // our RevealNewPages finishes (or we leave the memory) so our reveal isn't skipped.
+            string activeScene = GetActiveSceneName();
+            if ((kind == RevealKindPage || kind == RevealKindChart)
+                && !_revealBarrierActive
+                && !string.IsNullOrEmpty(activeScene)
+                && activeScene.StartsWith("d0", StringComparison.Ordinal)
+                && !_completedRevealMoments.Contains(activeScene))
+            {
+                bool matchesActiveMemory = (kind == RevealKindPage && string.Equals(id, activeScene, StringComparison.Ordinal));
+                if (!matchesActiveMemory && kind == RevealKindChart && Story.it != null)
+                {
+                    try
+                    {
+                        Story.Moment sm = Story.it.GetMoment(activeScene);
+                        matchesActiveMemory = sm != null && sm.disaster != null && string.Equals(sm.disaster.id, id, StringComparison.Ordinal);
+                    }
+                    catch { }
+                }
+                if (matchesActiveMemory)
+                {
+                    _deferredRemoteReveals.Add(new KeyValuePair<byte, string>(kind, id));
+                    FlightRecorder.Record("book.reveal.deferred", new Dictionary<string, object>
+                    {
+                        { "kind", (int)kind },
+                        { "id", id }
+                    });
+                    return;
+                }
+            }
+
             using (ApplyGuard.Enter())
             {
-                if (kind == RevealKindPage)
-                {
-                    SaveData.MomentData md = SaveData.it.moment[id];
-                    if (md != null)
-                    {
-                        md.revealedPageInBook = true;
-                    }
-                    if (Story.it != null)
-                    {
-                        Story.Moment moment = Story.it.GetMoment(id);
-                        if (moment != null && moment.disaster != null)
-                        {
-                            SaveData.DisasterData dd = SaveData.it.disaster[moment.disaster.id];
-                            if (dd != null)
-                            {
-                                dd.revealedChartInBook = true;
-                            }
-                        }
-                    }
-                }
-                else if (kind == RevealKindChart)
-                {
-                    SaveData.DisasterData dd = SaveData.it.disaster[id];
-                    if (dd != null)
-                    {
-                        dd.revealedChartInBook = true;
-                    }
-                }
-                else if (kind == RevealKindChapter)
-                {
-                    SaveData.DisasterData dd = SaveData.it.disaster[id];
-                    if (dd != null)
-                    {
-                        dd.revealedChartInBook = true;
-                        dd.revealedDisappearancesInBook = true;
-                    }
-                }
+                ApplyBookRevealToSave(kind, id);
 
                 if (!(_revealBarrierActive && !_revealBarrierLocalReady))
                 {
@@ -1468,55 +1575,70 @@ namespace ObraDinnCoop.Sync
 
                 if (!local.markedCorrect)
                 {
+                    bool anyChanged = false;
                     using (ApplyGuard.Enter())
                     {
+                        string oldName = CanonicalState.NormalizeId(local.nameId);
+                        string oldFate = CanonicalState.NormalizeId(local.fateId);
                         if (hasName)
                         {
                             string newName = CanonicalState.NormalizeId(global::ObraDinnCoop.Bridge.SimpleJson.GetString(p, "nameId", "unknown"));
-                            if (IsRealCrewId(newName))
+                            if (newName != oldName)
                             {
-                                ClearDuplicateNameOnOtherUnlockedFaces(faceId, newName, modifiedMap);
+                                anyChanged = true;
+                                if (IsRealCrewId(newName))
+                                {
+                                    ClearDuplicateNameOnOtherUnlockedFaces(faceId, newName, modifiedMap);
+                                }
+                                local.nameId = newName;
                             }
-                            local.nameId = newName;
                         }
                         if (hasFate)
                         {
-                            local.fateId = CanonicalState.NormalizeId(global::ObraDinnCoop.Bridge.SimpleJson.GetString(p, "fateId", "unknown"));
-                        }
-
-                        CanonicalSnapshot.FaceEntry edited = new CanonicalSnapshot.FaceEntry();
-                        edited.Id = faceId;
-                        edited.NameId = CanonicalState.NormalizeId(local.nameId);
-                        edited.FateId = CanonicalState.NormalizeId(local.fateId);
-                        edited.MarkedCorrect = local.markedCorrect;
-                        modifiedMap[faceId] = edited;
-
-                        bool runValidation = !SessionManager.IsConnected || SessionManager.IsHost || CoopConfig.HasMutant("drop_book_sync");
-                        if (runValidation)
-                        {
-                            newlyLocked = ValidateAndLockFatesHeadless(faceId, SessionManager.IsHost || !SessionManager.IsConnected);
-                            for (int i = 0; i < newlyLocked.Count; i++)
+                            string newFate = CanonicalState.NormalizeId(global::ObraDinnCoop.Bridge.SimpleJson.GetString(p, "fateId", "unknown"));
+                            if (newFate != oldFate)
                             {
-                                string lid = newlyLocked[i];
-                                SaveData.FaceData lf = SaveData.it.face[lid];
-                                if (lf != null)
-                                {
-                                    ClearDuplicateNameOnOtherUnlockedFaces(lid, lid, modifiedMap);
-                                    CanonicalSnapshot.FaceEntry le = new CanonicalSnapshot.FaceEntry();
-                                    le.Id = lid;
-                                    le.NameId = CanonicalState.NormalizeId(lf.nameId);
-                                    le.FateId = CanonicalState.NormalizeId(lf.fateId);
-                                    le.MarkedCorrect = true;
-                                    modifiedMap[lid] = le;
-                                }
+                                anyChanged = true;
+                                local.fateId = newFate;
                             }
                         }
 
-                        RefreshOpenBook(newlyLocked.Count > 0);
-                        SyncShadowFacesFromSave();
+                        if (anyChanged || modifiedMap.Count > 0)
+                        {
+                            CanonicalSnapshot.FaceEntry edited = new CanonicalSnapshot.FaceEntry();
+                            edited.Id = faceId;
+                            edited.NameId = CanonicalState.NormalizeId(local.nameId);
+                            edited.FateId = CanonicalState.NormalizeId(local.fateId);
+                            edited.MarkedCorrect = local.markedCorrect;
+                            modifiedMap[faceId] = edited;
+
+                            bool runValidation = !SessionManager.IsConnected || SessionManager.IsHost || CoopConfig.HasMutant("drop_book_sync");
+                            if (runValidation)
+                            {
+                                newlyLocked = ValidateAndLockFatesHeadless(faceId, SessionManager.IsHost || !SessionManager.IsConnected);
+                                for (int i = 0; i < newlyLocked.Count; i++)
+                                {
+                                    string lid = newlyLocked[i];
+                                    SaveData.FaceData lf = SaveData.it.face[lid];
+                                    if (lf != null)
+                                    {
+                                        ClearDuplicateNameOnOtherUnlockedFaces(lid, lid, modifiedMap);
+                                        CanonicalSnapshot.FaceEntry le = new CanonicalSnapshot.FaceEntry();
+                                        le.Id = lid;
+                                        le.NameId = CanonicalState.NormalizeId(lf.nameId);
+                                        le.FateId = CanonicalState.NormalizeId(lf.fateId);
+                                        le.MarkedCorrect = true;
+                                        modifiedMap[lid] = le;
+                                    }
+                                }
+                            }
+
+                            RefreshOpenBook(newlyLocked.Count > 0);
+                            SyncShadowFacesFromSave();
+                        }
                     }
 
-                    if (IsSyncActive())
+                    if (modifiedMap.Count > 0 && IsSyncActive())
                     {
                         List<CanonicalSnapshot.FaceEntry> outList = new List<CanonicalSnapshot.FaceEntry>(modifiedMap.Values);
                         if (SessionManager.IsHost)
@@ -1621,6 +1743,18 @@ namespace ObraDinnCoop.Sync
 
                         if (afterName != before.NameId || afterFate != before.FateId || afterLocked != before.MarkedCorrect)
                         {
+                            // Host is authoritative for locking fates: revert any speculative local
+                            // markedCorrect lock on Guest so concurrent edits cannot permanently desync.
+                            if (!SessionManager.IsHost && !before.MarkedCorrect && afterLocked)
+                            {
+                                SaveData.FaceData mut = SaveData.it.face[before.Id];
+                                if (mut != null)
+                                {
+                                    mut.markedCorrect = false;
+                                }
+                                afterLocked = false;
+                            }
+
                             CanonicalSnapshot.FaceEntry fe = new CanonicalSnapshot.FaceEntry();
                             fe.Id = before.Id;
                             fe.NameId = afterName;
@@ -1628,7 +1762,7 @@ namespace ObraDinnCoop.Sync
                             fe.MarkedCorrect = afterLocked;
                             changed.Add(fe);
 
-                            if (!before.MarkedCorrect && afterLocked)
+                            if (SessionManager.IsHost && !before.MarkedCorrect && afterLocked)
                             {
                                 newlyLocked.Add(before.Id);
                             }
@@ -1869,6 +2003,19 @@ namespace ObraDinnCoop.Sync
                         _revealBarrierToastShown = true;
                         EmitToast("Waiting for partner to finish Logbook reveal...");
                     }
+                    return false;
+                }
+                return true;
+            }
+        }
+
+        [HarmonyPatch(typeof(ExitPortal), "PlayOpenAudio")]
+        private static class Patch_ExitPortalPlayOpenAudio
+        {
+            private static bool Prefix(ExitPortal __instance)
+            {
+                if (__instance != null && IsRevealBarrierHolding(__instance.momentId))
+                {
                     return false;
                 }
                 return true;
