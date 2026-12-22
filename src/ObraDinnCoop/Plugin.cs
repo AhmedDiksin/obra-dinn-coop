@@ -6,6 +6,7 @@ using HarmonyLib;
 using ObraDinnCoop.Bridge;
 using ObraDinnCoop.Net;
 using ObraDinnCoop.Sync;
+using ObraDinnCoop.UI;
 using UnityEngine;
 
 namespace ObraDinnCoop
@@ -56,6 +57,12 @@ namespace ObraDinnCoop
             {
                 CoopBridgeServer.Start(CoopConfig.BridgePort);
             }
+
+            PlayerSync.Initialize();
+            WorldSync.Initialize();
+            BookSync.Initialize();
+            MemorySync.Initialize();
+            CoopOverlayUI.Initialize();
 
             GameObject runnerGo = new GameObject("ObraDinnCoopRunner");
             UnityEngine.Object.DontDestroyOnLoad(runnerGo);
@@ -140,6 +147,51 @@ namespace ObraDinnCoop
                 LogError("FocusAndInput.Tick failed: " + ex);
             }
 
+            try
+            {
+                PlayerSync.Tick();
+            }
+            catch (Exception ex)
+            {
+                LogError("PlayerSync.Tick failed: " + ex);
+            }
+
+            try
+            {
+                WorldSync.Tick();
+            }
+            catch (Exception ex)
+            {
+                LogError("WorldSync.Tick failed: " + ex);
+            }
+
+            try
+            {
+                BookSync.Tick();
+            }
+            catch (Exception ex)
+            {
+                LogError("BookSync.Tick failed: " + ex);
+            }
+
+            try
+            {
+                MemorySync.Tick();
+            }
+            catch (Exception ex)
+            {
+                LogError("MemorySync.Tick failed: " + ex);
+            }
+
+            try
+            {
+                CoopOverlayUI.Tick();
+            }
+            catch (Exception ex)
+            {
+                LogError("CoopOverlayUI.Tick failed: " + ex);
+            }
+
             if (OnUpdateTick != null)
             {
                 try
@@ -171,6 +223,46 @@ namespace ObraDinnCoop
                 {
                     LogError("OnShutdown failed: " + ex);
                 }
+            }
+
+            try
+            {
+                CoopOverlayUI.Shutdown();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                MemorySync.Shutdown();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                BookSync.Shutdown();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                WorldSync.Shutdown();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                PlayerSync.Shutdown();
+            }
+            catch
+            {
             }
 
             try
@@ -234,6 +326,18 @@ namespace ObraDinnCoop
                 _lastRealtime = now;
             }
             Plugin.PumpFrame();
+        }
+
+        private void OnGUI()
+        {
+            try
+            {
+                CoopOverlayUI.OnGUI();
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogError("CoopOverlayUI.OnGUI failed: " + ex);
+            }
         }
 
         private void OnDestroy()

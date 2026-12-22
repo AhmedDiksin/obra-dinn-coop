@@ -1,0 +1,1369 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using HarmonyLib;
+using ObraDinnCoop.Bridge;
+using ObraDinnCoop.Net;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace ObraDinnCoop.Sync
+{
+    public static class MemorySync
+    {
+        public static event Action<string> OnToast;
+
+        private const byte GhostPhaseStart = 1;
+        private const byte GhostPhaseComplete = 2;
+
+        private const string ExploringToken = "__EXPLORING__";
+        private const float LoadGuardSeconds = 0.75f;
+
+        private static bool _initialized;
+        private static uint _lastAppliedEpoch;
+        private static float _lastLoadIssuedAt = -100f;
+        private static float _lastPollTime = -100f;
+
+        private sealed class PendingTransition
+        {
+            public uint Epoch;
+            public string Target;
+            public bool Fast;
+            public CanonicalSnapshot PreSnapshot;
+            public bool ApplySnapshot;
+        }
+
+        private static PendingTransition _pendingTransition;
+        private static string _pendingPullCorpseMomentId = string.Empty;
+        private static string _activeGhostRevealMomentId = string.Empty;
+
+        // Cached reflection fields for private game internals.
+        private static bool _reflectionResolved;
+        private static FieldInfo _fiCorpseUnlocked;
+        private static FieldInfo _fiCorpseVisited;
+        private static FieldInfo _fiLanternOn;
+        private static FieldInfo _fiMomentStater;
+        private static FieldInfo _fiGhostMomentId;
+        private static FieldInfo _fiGhostCorpses;
+        private static FieldInfo _fiGhostStater;
+        private static FieldInfo _fiInitResultTurnOn;
+
+        public static void Initialize()
+        {
+            if (_initialized)
+            {
+                return;
+            }
+            _initialized = true;
+
+            ResolveReflection();
+            Plugin.PatchModule(typeof(MemorySync), "MemorySync");
+
+            SessionManager.OnMessageReceived += HandleMessage;
+            SessionManager.OnSnapshotApplied += HandleSnapshotApplied;
+            SessionManager.OnPeerDisconnected += HandlePeerDisconnected;
+
+            RegisterBridgeVerbs();
+            Plugin.LogInfo("MemorySync initialized.");
+        }
+
+        public static void Tick()
+        {
+            float now = Time.realtimeSinceStartup;
+
+            // Execute queued remote scene transition once blackout clears and load cooldown elapsed.
+            if (_pendingTransition != null && !IsSyncBlockedByMutant())
+            {
+                bool blackingOut = false;
+                try
+                {
+                    blackingOut = Monitor.blackingOut;
+                }
+                catch
+                {
+                    blackingOut = false;
+                }
+
+                if (!blackingOut && (now - _lastLoadIssuedAt >= LoadGuardSeconds))
+                {
+                    PendingTransition cmd = _pendingTransition;
+                    _pendingTransition = null;
+                    ExecutePendingTransition(cmd, now);
+                }
+            }
+
+            // Poll at ~10 Hz on unscaled real time for corpse unlock and GhostReveal completion.
+            if (now - _lastPollTime >= 0.1f)
+            {
+                _lastPollTime = now;
+                PollUnlockAndGhostCompletion();
+            }
+        }
+
+        public static void Shutdown()
+        {
+            if (!_initialized)
+            {
+                return;
+            }
+            _initialized = false;
+
+            _pendingTransition = null;
+            _pendingPullCorpseMomentId = string.Empty;
+            _activeGhostRevealMomentId = string.Empty;
+
+            SessionManager.OnMessageReceived -= HandleMessage;
+            SessionManager.OnSnapshotApplied -= HandleSnapshotApplied;
+            SessionManager.OnPeerDisconnected -= HandlePeerDisconnected;
+        }
+
+        private static void HandlePeerDisconnected()
+        {
+            _lastAppliedEpoch = 0;
+            _pendingTransition = null;
+            _pendingPullCorpseMomentId = string.Empty;
+            _activeGhostRevealMomentId = string.Empty;
+        }
+
+        private static bool IsSyncBlockedByMutant()
+        {
+            return CoopConfig.HasMutant("drop_memory_sync");
+        }
+
+        private static bool IsSyncActive()
+        {
+            return SessionManager.IsConnected && !IsSyncBlockedByMutant();
+        }
+
+        private static void EmitToast(string msg)
+        {
+            if (string.IsNullOrEmpty(msg))
+            {
+                return;
+            }
+            if (OnToast != null)
+            {
+                try
+                {
+                    OnToast(msg);
+                }
+                catch (Exception ex)
+                {
+                    Plugin.LogWarning("MemorySync.OnToast listener error: " + ex.Message);
+                }
+            }
+        }
+
+        private static void ResolveReflection()
+        {
+            if (_reflectionResolved)
+            {
+                return;
+            }
+            _reflectionResolved = true;
+
+            BindingFlags instNonPub = BindingFlags.Instance | BindingFlags.NonPublic;
+
+            _fiCorpseUnlocked = typeof(CorpseBox).GetField("alreadyUnlocked_", instNonPub);
+            _fiCorpseVisited = typeof(CorpseBox).GetField("alreadyVisited_", instNonPub);
+            _fiLanternOn = typeof(Lantern).GetField("on", instNonPub);
+            _fiMomentStater = typeof(MomentLogic).GetField("stater", instNonPub);
+            _fiGhostMomentId = typeof(GhostReveal).GetField("revealingMomentId", instNonPub);
+            _fiGhostCorpses = typeof(GhostReveal).GetField("corpses", instNonPub);
+            _fiGhostStater = typeof(GhostReveal).GetField("stater", instNonPub);
+
+            Type initResultType = typeof(GhostReveal).GetNestedType("InitResult", BindingFlags.NonPublic);
+            if (initResultType != null)
+            {
+                _fiInitResultTurnOn = initResultType.GetField("turnOn", BindingFlags.Instance | BindingFlags.Public);
+            }
+        }
+
+        private static bool IsValidTransitionTarget(string target)
+        {
+            if (string.IsNullOrEmpty(target))
+            {
+                return false;
+            }
+            if (target == ExploringToken || target == "Ship" || target == "Office")
+            {
+                return true;
+            }
+            try
+            {
+                return Game.IsValidScene(target);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string GetActiveSceneName()
+        {
+            try
+            {
+                Scene s = SceneManager.GetActiveScene();
+                return s.IsValid() ? (s.name ?? string.Empty) : string.Empty;
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        private static void ExecuteLocalSceneLoad(string target)
+        {
+            BookSync.ForceCloseBookForSceneChange();
+            _lastLoadIssuedAt = Time.realtimeSinceStartup;
+
+            using (ApplyGuard.Enter())
+            {
+                if (target == ExploringToken)
+                {
+                    Game.LoadExploringScene();
+                }
+                else if (target == "Ship")
+                {
+                    Game.LoadStartingShip();
+                }
+                else if (target == "Office")
+                {
+                    Monitor.BlackOut(3);
+                    SceneManager.LoadScene("Office", LoadSceneMode.Single);
+                }
+                else
+                {
+                    Game.LoadMomentScene(target);
+                }
+            }
+        }
+
+        private static void ExecutePendingTransition(PendingTransition cmd, float now)
+        {
+            if (cmd == null || string.IsNullOrEmpty(cmd.Target))
+            {
+                return;
+            }
+
+            // Critical order from docs/03-re-memories-world.md:
+            // 1. Force-close Book safely.
+            // 2. Apply preSnapshot BEFORE loading scene (CorpseBox.Awake reads SaveData once).
+            // 3. Load scene inside ApplyGuard.Enter().
+            BookSync.ForceCloseBookForSceneChange();
+
+            if (cmd.ApplySnapshot && cmd.PreSnapshot != null)
+            {
+                CanonicalState.ApplyToGame(cmd.PreSnapshot, false);
+            }
+
+            if (cmd.Epoch > _lastAppliedEpoch)
+            {
+                _lastAppliedEpoch = cmd.Epoch;
+            }
+            if (cmd.Epoch > SessionManager.TransitionEpoch)
+            {
+                SessionManager.TransitionEpoch = cmd.Epoch;
+            }
+
+            _lastLoadIssuedAt = now;
+            string toastTarget = cmd.Target == ExploringToken ? "Ship" : cmd.Target;
+            EmitToast("Entering " + toastTarget + "...");
+
+            FlightRecorder.Record("memory.transition.exec", new Dictionary<string, object>
+            {
+                { "epoch", (int)cmd.Epoch },
+                { "target", cmd.Target },
+                { "fast", cmd.Fast }
+            });
+
+            using (ApplyGuard.Enter())
+            {
+                if (cmd.Target == ExploringToken)
+                {
+                    Game.LoadExploringScene();
+                }
+                else if (cmd.Target == "Ship")
+                {
+                    Game.LoadStartingShip();
+                }
+                else if (cmd.Target == "Office")
+                {
+                    Monitor.BlackOut(3);
+                    SceneManager.LoadScene("Office", LoadSceneMode.Single);
+                }
+                else
+                {
+                    Game.LoadMomentScene(cmd.Target);
+                }
+            }
+        }
+
+        private static void BroadcastSceneTransitionCommand(string target, bool fast)
+        {
+            if (!IsSyncActive() || !SessionManager.IsHost)
+            {
+                return;
+            }
+
+            uint epoch = SessionManager.TransitionEpoch + 1;
+            SessionManager.TransitionEpoch = epoch;
+            _lastAppliedEpoch = epoch;
+
+            CanonicalSnapshot preSnap = CanonicalState.Capture();
+
+            byte[] payload = Protocol.EncodePayload(delegate(BinaryWriter bw)
+            {
+                bw.Write(epoch);
+                bw.Write(target ?? string.Empty);
+                bw.Write(fast);
+                CanonicalState.WriteSnapshot(bw, preSnap);
+            });
+
+            SessionManager.SendReliable(MsgType.SceneTransitionCommand, payload);
+
+            FlightRecorder.Record("memory.transition.cmd", new Dictionary<string, object>
+            {
+                { "epoch", (int)epoch },
+                { "target", target ?? string.Empty },
+                { "fast", fast },
+                { "stateHash", preSnap.StateHash }
+            });
+        }
+
+        private static void SendSceneTransitionRequest(string target, bool fast, string reason)
+        {
+            if (!IsSyncActive())
+            {
+                return;
+            }
+
+            byte[] payload = Protocol.EncodePayload(delegate(BinaryWriter bw)
+            {
+                bw.Write(target ?? string.Empty);
+                bw.Write(fast);
+                bw.Write(reason ?? string.Empty);
+            });
+
+            SessionManager.SendReliable(MsgType.SceneTransitionRequest, payload);
+
+            FlightRecorder.Record("memory.transition.req", new Dictionary<string, object>
+            {
+                { "target", target ?? string.Empty },
+                { "fast", fast },
+                { "reason", reason ?? string.Empty }
+            });
+        }
+
+        private static void BroadcastMomentVisitUpdate(string momentId)
+        {
+            if (!IsSyncActive() || string.IsNullOrEmpty(momentId) || SaveData.it == null)
+            {
+                return;
+            }
+
+            SaveData.MomentDataRo m = SaveData.it.momentRo[momentId];
+            if (m == null)
+            {
+                return;
+            }
+
+            byte[] payload = Protocol.EncodePayload(delegate(BinaryWriter bw)
+            {
+                bw.Write(momentId);
+                bw.Write(m.visitCount);
+                bw.Write(m.unlocked);
+                bw.Write(m.revealedGhosts);
+                bw.Write(m.revealedPageInBook);
+            });
+
+            SessionManager.SendReliable(MsgType.MomentVisitUpdate, payload);
+
+            FlightRecorder.Record("memory.moment.sent", new Dictionary<string, object>
+            {
+                { "momentId", momentId },
+                { "visitCount", m.visitCount },
+                { "unlocked", m.unlocked },
+                { "revealedGhosts", m.revealedGhosts },
+                { "revealedPageInBook", m.revealedPageInBook }
+            });
+        }
+
+        private static void BroadcastGhostRevealSync(string momentId, byte phase)
+        {
+            if (!IsSyncActive() || string.IsNullOrEmpty(momentId))
+            {
+                return;
+            }
+
+            byte[] payload = Protocol.EncodePayload(delegate(BinaryWriter bw)
+            {
+                bw.Write(momentId);
+                bw.Write(phase);
+            });
+
+            SessionManager.SendReliable(MsgType.GhostRevealSync, payload);
+
+            FlightRecorder.Record("memory.ghost.sent", new Dictionary<string, object>
+            {
+                { "momentId", momentId },
+                { "phase", (int)phase }
+            });
+        }
+
+        private static void PollUnlockAndGhostCompletion()
+        {
+            if (SaveData.it == null)
+            {
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(_pendingPullCorpseMomentId))
+            {
+                try
+                {
+                    SaveData.MomentDataRo md = SaveData.it.momentRo[_pendingPullCorpseMomentId];
+                    if (md != null && md.unlocked)
+                    {
+                        string unlockedId = _pendingPullCorpseMomentId;
+                        _pendingPullCorpseMomentId = string.Empty;
+                        BroadcastMomentVisitUpdate(unlockedId);
+                        EmitToast("Unlocked memory: " + unlockedId);
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            if (!string.IsNullOrEmpty(_activeGhostRevealMomentId))
+            {
+                try
+                {
+                    SaveData.MomentDataRo md = SaveData.it.momentRo[_activeGhostRevealMomentId];
+                    if (md != null && md.revealedGhosts)
+                    {
+                        string doneId = _activeGhostRevealMomentId;
+                        _activeGhostRevealMomentId = string.Empty;
+                        if (SessionManager.IsHost)
+                        {
+                            BroadcastGhostRevealSync(doneId, GhostPhaseComplete);
+                        }
+                        EmitToast("Ghost trail revealed: " + doneId);
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private static void RefreshSceneProgressionObjects()
+        {
+            ResolveReflection();
+
+            // Refresh Phantoms (deck gates / progressive ship geometry).
+            try
+            {
+                Phantom[] phantoms = UnityEngine.Object.FindObjectsOfType<Phantom>();
+                for (int i = 0; i < phantoms.Length; i++)
+                {
+                    Phantom ph = phantoms[i];
+                    if (ph == null) continue;
+                    bool wantAfter = false;
+                    if (ph.method == Phantom.Method.AfterMomentVisited)
+                    {
+                        if (!string.IsNullOrEmpty(ph.momentId))
+                        {
+                            wantAfter = SaveData.it.momentRo[ph.momentId].visited;
+                        }
+                        if (!string.IsNullOrEmpty(ph.orMomentId))
+                        {
+                            wantAfter = wantAfter || SaveData.it.momentRo[ph.orMomentId].visited;
+                        }
+                    }
+                    else if (ph.method == Phantom.Method.AfterMomentUnlocked)
+                    {
+                        if (!string.IsNullOrEmpty(ph.momentId))
+                        {
+                            wantAfter = SaveData.it.momentRo[ph.momentId].unlocked;
+                        }
+                        if (!string.IsNullOrEmpty(ph.orMomentId))
+                        {
+                            wantAfter = wantAfter || SaveData.it.momentRo[ph.orMomentId].unlocked;
+                        }
+                    }
+                    else if (!string.IsNullOrEmpty(ph.externalStatId))
+                    {
+                        wantAfter = SaveData.it.GetStat(ph.externalStatId, 0) > 0;
+                    }
+                    ph.Force(wantAfter);
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogWarning("Refresh Phantoms failed: " + ex.Message);
+            }
+
+            // Refresh VisHiderPartitions.
+            try
+            {
+                VisHiderPartition[] parts = UnityEngine.Object.FindObjectsOfType<VisHiderPartition>();
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    if (parts[i] != null)
+                    {
+                        parts[i].CheckMomentVisited();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogWarning("Refresh VisHiderPartitions failed: " + ex.Message);
+            }
+
+            // Refresh Lanterns driven by LanternPhantom.
+            try
+            {
+                Lantern[] lanterns = UnityEngine.Object.FindObjectsOfType<Lantern>();
+                for (int i = 0; i < lanterns.Length; i++)
+                {
+                    Lantern ln = lanterns[i];
+                    if (ln == null) continue;
+                    LanternPhantom lp = ln.GetComponentInParent<LanternPhantom>();
+                    if (lp != null && lp.wantOn && _fiLanternOn != null)
+                    {
+                        _fiLanternOn.SetValue(ln, true);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogWarning("Refresh LanternPhantoms failed: " + ex.Message);
+            }
+
+            // Refresh CorpseBox cached unlocked/visited flags.
+            try
+            {
+                List<CorpseBox> boxes = GetAllCorpseBoxes();
+                for (int i = 0; i < boxes.Count; i++)
+                {
+                    CorpseBox cb = boxes[i];
+                    if (cb == null || string.IsNullOrEmpty(cb.visitMomentId)) continue;
+                    SaveData.MomentDataRo md = SaveData.it.momentRo[cb.visitMomentId];
+                    if (md == null) continue;
+                    if (_fiCorpseUnlocked != null)
+                    {
+                        _fiCorpseUnlocked.SetValue(cb, md.unlocked);
+                    }
+                    if (_fiCorpseVisited != null)
+                    {
+                        _fiCorpseVisited.SetValue(cb, md.visited);
+                    }
+                    if (cb.focusGo != null)
+                    {
+                        cb.focusGo.SetActive(cb.canVisit);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogWarning("Refresh CorpseBox cache failed: " + ex.Message);
+            }
+        }
+
+        private static bool CompleteGhostRevealLocally(string momentId, bool broadcastIfHost)
+        {
+            ResolveReflection();
+            GhostReveal gr = null;
+            try
+            {
+                gr = UnityEngine.Object.FindObjectOfType<GhostReveal>();
+            }
+            catch
+            {
+                gr = null;
+            }
+
+            string targetMomentId = momentId;
+            if (string.IsNullOrEmpty(targetMomentId) && gr != null && _fiGhostMomentId != null)
+            {
+                try
+                {
+                    targetMomentId = _fiGhostMomentId.GetValue(gr) as string;
+                }
+                catch
+                {
+                }
+            }
+            if (string.IsNullOrEmpty(targetMomentId) && SaveData.it != null && SaveData.it.general != null)
+            {
+                targetMomentId = SaveData.it.general.lastVisitedMomentId;
+            }
+
+            int activatedCorpses = 0;
+            using (ApplyGuard.Enter())
+            {
+                if (SaveData.it != null && !string.IsNullOrEmpty(targetMomentId))
+                {
+                    SaveData.MomentData md = SaveData.it.moment[targetMomentId];
+                    if (md != null)
+                    {
+                        md.revealedGhosts = true;
+                    }
+                }
+
+                if (gr != null)
+                {
+                    try
+                    {
+                        if (gr.allCorpsesInLevel != null)
+                        {
+                            for (int i = 0; i < gr.allCorpsesInLevel.Count; i++)
+                            {
+                                Corpse c = gr.allCorpsesInLevel[i];
+                                if (c != null && c.gameObject != null && !c.gameObject.activeSelf)
+                                {
+                                    c.gameObject.SetActive(true);
+                                    activatedCorpses++;
+                                }
+                            }
+                        }
+
+                        if (_fiGhostCorpses != null)
+                        {
+                            List<Corpse> hidden = _fiGhostCorpses.GetValue(gr) as List<Corpse>;
+                            if (hidden != null)
+                            {
+                                for (int i = 0; i < hidden.Count; i++)
+                                {
+                                    Corpse c = hidden[i];
+                                    if (c != null && c.gameObject != null && !c.gameObject.activeSelf)
+                                    {
+                                        c.gameObject.SetActive(true);
+                                        activatedCorpses++;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (gr.vaporEmit != null)
+                        {
+                            gr.vaporEmit.emitting = false;
+                        }
+                        if (gr.vaporTrail != null)
+                        {
+                            gr.vaporTrail.enabled = false;
+                        }
+
+                        // Move stater to Done if present, then disable GhostReveal cleanly.
+                        if (_fiGhostStater != null)
+                        {
+                            object staterObj = _fiGhostStater.GetValue(gr);
+                            if (staterObj != null)
+                            {
+                                Type stateEnum = typeof(GhostReveal).GetNestedType("State", BindingFlags.NonPublic);
+                                if (stateEnum != null)
+                                {
+                                    object doneVal = Enum.Parse(stateEnum, "Done");
+                                    MethodInfo goMi = staterObj.GetType().GetMethod("Go", new Type[] { stateEnum, typeof(bool) });
+                                    if (goMi != null)
+                                    {
+                                        // Disable component first so trail step won't re-enter.
+                                        gr.enabled = false;
+                                        goMi.Invoke(staterObj, new object[] { doneVal, false });
+                                    }
+                                }
+                            }
+                        }
+
+                        gr.enabled = false;
+                    }
+                    catch (Exception ex)
+                    {
+                        Plugin.LogWarning("CompleteGhostRevealLocally cleanup error: " + ex.Message);
+                    }
+                }
+
+                if (Player.instance != null)
+                {
+                    try
+                    {
+                        Player.instance.SetGhostReveal(WatchHand.ExploringForce.None);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                _activeGhostRevealMomentId = string.Empty;
+            }
+
+            if (broadcastIfHost && IsSyncActive() && !string.IsNullOrEmpty(targetMomentId))
+            {
+                BroadcastGhostRevealSync(targetMomentId, GhostPhaseComplete);
+            }
+
+            FlightRecorder.Record("memory.ghost.completed", new Dictionary<string, object>
+            {
+                { "momentId", targetMomentId ?? string.Empty },
+                { "activatedCorpses", activatedCorpses }
+            });
+
+            return !string.IsNullOrEmpty(targetMomentId);
+        }
+
+        private static List<CorpseBox> GetAllCorpseBoxes()
+        {
+            List<CorpseBox> list = new List<CorpseBox>();
+            if (Player.instance != null &&
+                Player.instance.watchHand != null &&
+                Player.instance.watchHand.corpseBoxFinder != null &&
+                Player.instance.watchHand.corpseBoxFinder.allCorpseBoxesInLevel != null)
+            {
+                List<CorpseBox> src = Player.instance.watchHand.corpseBoxFinder.allCorpseBoxesInLevel;
+                for (int i = 0; i < src.Count; i++)
+                {
+                    if (src[i] != null) list.Add(src[i]);
+                }
+                return list;
+            }
+
+            CorpseBox[] found = UnityEngine.Object.FindObjectsOfType<CorpseBox>();
+            for (int i = 0; i < found.Length; i++)
+            {
+                if (found[i] != null) list.Add(found[i]);
+            }
+            return list;
+        }
+
+        private static string GetMomentStateName(MomentLogic ml)
+        {
+            ResolveReflection();
+            if (ml == null || _fiMomentStater == null)
+            {
+                return string.Empty;
+            }
+            try
+            {
+                object staterObj = _fiMomentStater.GetValue(ml);
+                if (staterObj == null) return string.Empty;
+                PropertyInfo pi = staterObj.GetType().GetProperty("curStateId");
+                if (pi == null) return string.Empty;
+                object val = pi.GetValue(staterObj, null);
+                return val != null ? val.ToString() : string.Empty;
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        private static void HandleMessage(MsgType msgType, BinaryReader br)
+        {
+            if (IsSyncBlockedByMutant())
+            {
+                return;
+            }
+
+            switch (msgType)
+            {
+                case MsgType.SceneTransitionRequest:
+                    HandleSceneTransitionRequest(br);
+                    break;
+                case MsgType.SceneTransitionCommand:
+                    HandleSceneTransitionCommand(br);
+                    break;
+                case MsgType.MomentVisitUpdate:
+                    HandleMomentVisitUpdate(br);
+                    break;
+                case MsgType.GhostRevealSync:
+                    HandleGhostRevealSync(br);
+                    break;
+            }
+        }
+
+        private static void HandleSceneTransitionRequest(BinaryReader br)
+        {
+            if (!SessionManager.IsHost)
+            {
+                return;
+            }
+
+            string target = br.ReadString();
+            bool fast = br.ReadBoolean();
+            string reason = br.ReadString();
+
+            if (!IsValidTransitionTarget(target))
+            {
+                Plugin.LogWarning("Rejected invalid SceneTransitionRequest target='" + target + "' reason='" + reason + "'");
+                return;
+            }
+
+            FlightRecorder.Record("memory.transition.req_recv", new Dictionary<string, object>
+            {
+                { "target", target },
+                { "fast", fast },
+                { "reason", reason ?? string.Empty }
+            });
+
+            BroadcastSceneTransitionCommand(target, fast);
+            EmitToast("Partner requested: " + (target == ExploringToken ? "Ship" : target));
+            ExecuteLocalSceneLoad(target);
+        }
+
+        private static void HandleSceneTransitionCommand(BinaryReader br)
+        {
+            if (SessionManager.IsHost)
+            {
+                return;
+            }
+
+            uint epoch = br.ReadUInt32();
+            string target = br.ReadString();
+            bool fast = br.ReadBoolean();
+            CanonicalSnapshot preSnap = CanonicalState.ReadSnapshot(br);
+
+            if (epoch <= _lastAppliedEpoch)
+            {
+                Plugin.LogInfo("Ignoring duplicate/stale SceneTransitionCommand epoch=" + epoch + " <= " + _lastAppliedEpoch);
+                return;
+            }
+
+            if (!IsValidTransitionTarget(target))
+            {
+                Plugin.LogWarning("Ignoring invalid SceneTransitionCommand target='" + target + "'");
+                return;
+            }
+
+            PendingTransition cmd = new PendingTransition();
+            cmd.Epoch = epoch;
+            cmd.Target = target;
+            cmd.Fast = fast;
+            cmd.PreSnapshot = preSnap;
+            cmd.ApplySnapshot = preSnap != null;
+
+            _pendingTransition = cmd;
+
+            FlightRecorder.Record("memory.transition.cmd_recv", new Dictionary<string, object>
+            {
+                { "epoch", (int)epoch },
+                { "target", target },
+                { "fast", fast }
+            });
+        }
+
+        private static void HandleMomentVisitUpdate(BinaryReader br)
+        {
+            string momentId = br.ReadString();
+            int visitCount = br.ReadInt32();
+            bool unlocked = br.ReadBoolean();
+            bool revealedGhosts = br.ReadBoolean();
+            bool revealedPageInBook = br.ReadBoolean();
+
+            if (SaveData.it == null || string.IsNullOrEmpty(momentId))
+            {
+                return;
+            }
+
+            using (ApplyGuard.Enter())
+            {
+                SaveData.MomentData md = SaveData.it.moment[momentId];
+                if (md != null)
+                {
+                    if (visitCount > md.visitCount) md.visitCount = visitCount;
+                    if (unlocked) md.unlocked = true;
+                    if (revealedGhosts) md.revealedGhosts = true;
+                    if (revealedPageInBook) md.revealedPageInBook = true;
+                }
+
+                if (Story.it != null)
+                {
+                    Story.Moment sm = Story.it.GetMoment(momentId);
+                    if (sm != null)
+                    {
+                        SaveData.it.UpdateZoneCompletion(sm.zone);
+                    }
+                }
+
+                RefreshSceneProgressionObjects();
+            }
+
+            FlightRecorder.Record("memory.moment.applied", new Dictionary<string, object>
+            {
+                { "momentId", momentId },
+                { "visitCount", visitCount },
+                { "unlocked", unlocked },
+                { "revealedGhosts", revealedGhosts },
+                { "revealedPageInBook", revealedPageInBook }
+            });
+        }
+
+        private static void HandleGhostRevealSync(BinaryReader br)
+        {
+            string momentId = br.ReadString();
+            byte phase = br.ReadByte();
+
+            FlightRecorder.Record("memory.ghost.recv", new Dictionary<string, object>
+            {
+                { "momentId", momentId ?? string.Empty },
+                { "phase", (int)phase }
+            });
+
+            if (phase == GhostPhaseStart)
+            {
+                _activeGhostRevealMomentId = momentId ?? string.Empty;
+                EmitToast("Ghost trail active: " + (momentId ?? string.Empty));
+            }
+            else if (phase == GhostPhaseComplete)
+            {
+                CompleteGhostRevealLocally(momentId, false);
+                EmitToast("Ghost trail revealed: " + (momentId ?? string.Empty));
+            }
+        }
+
+        private static void HandleSnapshotApplied(CanonicalSnapshot snap)
+        {
+            if (snap == null || SessionManager.IsHost || IsSyncBlockedByMutant())
+            {
+                return;
+            }
+
+            string target = snap.ActiveScene ?? string.Empty;
+            bool isPlayScene = (target == "Ship" || target == "Office" || target.StartsWith("d0", StringComparison.Ordinal));
+            if (!isPlayScene)
+            {
+                return;
+            }
+
+            string cur = GetActiveSceneName();
+            if (cur == target)
+            {
+                return;
+            }
+
+            // CanonicalState.ApplyToGame already ran right before OnSnapshotApplied.
+            PendingTransition cmd = new PendingTransition();
+            cmd.Epoch = SessionManager.TransitionEpoch;
+            cmd.Target = target;
+            cmd.Fast = true;
+            cmd.PreSnapshot = null;
+            cmd.ApplySnapshot = false;
+            _pendingTransition = cmd;
+
+            FlightRecorder.Record("memory.latejoin.queued", new Dictionary<string, object>
+            {
+                { "fromScene", cur },
+                { "targetScene", target },
+                { "epoch", (int)SessionManager.TransitionEpoch }
+            });
+        }
+
+        private static void RegisterBridgeVerbs()
+        {
+            CoopBridgeServer.Register("watch.listCorpses", delegate(Dictionary<string, object> p)
+            {
+                List<CorpseBox> boxes = GetAllCorpseBoxes();
+                Vector3 foot = Player.instance != null ? Player.instance.footPos : Vector3.zero;
+                List<object> items = new List<object>(boxes.Count);
+
+                for (int i = 0; i < boxes.Count; i++)
+                {
+                    CorpseBox cb = boxes[i];
+                    if (cb == null) continue;
+                    Vector3 c = cb.worldBounds.center;
+                    Dictionary<string, object> center = new Dictionary<string, object>();
+                    center["x"] = Math.Round(c.x, 3);
+                    center["y"] = Math.Round(c.y, 3);
+                    center["z"] = Math.Round(c.z, 3);
+
+                    Dictionary<string, object> d = new Dictionary<string, object>();
+                    d["visitMomentId"] = cb.visitMomentId ?? string.Empty;
+                    d["center"] = center;
+                    d["distance"] = Math.Round(Vector3.Distance(foot, c), 3);
+                    d["alreadyUnlocked"] = cb.alreadyUnlocked;
+                    d["alreadyVisited"] = cb.alreadyVisited;
+                    d["canVisit"] = cb.canVisit;
+                    d["inceptive"] = cb.inceptive;
+                    d["activeInHierarchy"] = cb.gameObject.activeInHierarchy;
+                    items.Add(d);
+                }
+
+                Dictionary<string, object> res = new Dictionary<string, object>();
+                res["corpses"] = items;
+                res["count"] = items.Count;
+                return res;
+            });
+
+            CoopBridgeServer.Register("watch.useCorpse", delegate(Dictionary<string, object> p)
+            {
+                string momentId = global::ObraDinnCoop.Bridge.SimpleJson.GetString(p, "momentId", string.Empty);
+                bool fast = global::ObraDinnCoop.Bridge.SimpleJson.GetBool(p, "fast", true);
+                if (string.IsNullOrEmpty(momentId))
+                {
+                    throw new ArgumentException("Missing momentId");
+                }
+
+                // If Guest is connected and sync enabled, route through Host-authoritative request.
+                if (SessionManager.IsGuest && IsSyncActive())
+                {
+                    SendSceneTransitionRequest(momentId, fast, "watch.useCorpse");
+                    Dictionary<string, object> gd = new Dictionary<string, object>();
+                    gd["requested"] = true;
+                    gd["momentId"] = momentId;
+                    gd["fast"] = fast;
+                    gd["mode"] = "request";
+                    return gd;
+                }
+
+                CorpseBox targetBox = null;
+                List<CorpseBox> boxes = GetAllCorpseBoxes();
+                for (int i = 0; i < boxes.Count; i++)
+                {
+                    if (boxes[i] != null && boxes[i].visitMomentId == momentId)
+                    {
+                        targetBox = boxes[i];
+                        break;
+                    }
+                }
+
+                WatchHost host = null;
+                if (Player.instance != null && Player.instance.watchHand != null)
+                {
+                    host = Player.instance.watchHand.host;
+                }
+                MomentLogic ml = host as MomentLogic;
+                if (ml == null)
+                {
+                    ml = UnityEngine.Object.FindObjectOfType<MomentLogic>();
+                }
+                if (host == null)
+                {
+                    host = ml;
+                }
+                if (host == null)
+                {
+                    throw new InvalidOperationException("No active WatchHost in scene");
+                }
+
+                string mode = "enter";
+                if (ml != null && !ml.isFinal && targetBox != null)
+                {
+                    if (!targetBox.alreadyUnlocked && !targetBox.alreadyVisited)
+                    {
+                        mode = "pull";
+                        ml.StartPullCorpse(targetBox);
+                    }
+                    else if (targetBox.canVisit)
+                    {
+                        mode = "inception";
+                        ml.StartInception(targetBox);
+                    }
+                    else
+                    {
+                        host.StartEnterMoment(momentId, fast);
+                    }
+                }
+                else
+                {
+                    host.StartEnterMoment(momentId, fast);
+                }
+
+                Dictionary<string, object> res = new Dictionary<string, object>();
+                res["started"] = true;
+                res["momentId"] = momentId;
+                res["fast"] = fast;
+                res["mode"] = mode;
+                return res;
+            });
+
+            CoopBridgeServer.Register("memory.getState", delegate(Dictionary<string, object> p)
+            {
+                MomentLogic ml = UnityEngine.Object.FindObjectOfType<MomentLogic>();
+                GhostReveal gr = UnityEngine.Object.FindObjectOfType<GhostReveal>();
+
+                string lastVisited = string.Empty;
+                int visitedCount = 0;
+                if (SaveData.it != null)
+                {
+                    if (SaveData.it.general != null)
+                    {
+                        lastVisited = SaveData.it.general.lastVisitedMomentId ?? string.Empty;
+                    }
+                    if (Story.it != null)
+                    {
+                        foreach (string mid in Story.it.IterateAllMomentIds(false))
+                        {
+                            if (!string.IsNullOrEmpty(mid) && SaveData.it.momentRo[mid].visited)
+                            {
+                                visitedCount++;
+                            }
+                        }
+                    }
+                }
+
+                bool exitOpen = false;
+                if (ml != null && ml.exitPortal != null)
+                {
+                    Transform openTr = ml.exitPortal.transform.FindDescendant("open", true);
+                    exitOpen = openTr != null && openTr.gameObject.activeSelf;
+                }
+
+                Dictionary<string, object> d = new Dictionary<string, object>();
+                d["activeScene"] = GetActiveSceneName();
+                d["momentId"] = ml != null ? (ml.id ?? string.Empty) : string.Empty;
+                d["isFinal"] = ml != null && ml.isFinal;
+                d["stateName"] = GetMomentStateName(ml);
+                d["exitPortalOpen"] = exitOpen;
+                d["hasGhostReveal"] = gr != null && gr.enabled;
+                d["pullableCorpseId"] = (ml != null && ml.pullableCorpseBox != null)
+                    ? (ml.pullableCorpseBox.visitMomentId ?? string.Empty)
+                    : string.Empty;
+                d["lastVisitedMomentId"] = lastVisited;
+                d["visitedMomentCount"] = visitedCount;
+                return d;
+            });
+
+            CoopBridgeServer.Register("memory.skipDialog", delegate(Dictionary<string, object> p)
+            {
+                bool skipped = false;
+                string detail = string.Empty;
+
+                Dialog dlg = null;
+                MomentLogic ml = UnityEngine.Object.FindObjectOfType<MomentLogic>();
+                if (ml != null && ml.dialog != null)
+                {
+                    dlg = ml.dialog;
+                }
+                else if (Game.instance != null)
+                {
+                    dlg = Game.instance.dialog;
+                }
+
+                if (dlg != null && dlg.isPlaying)
+                {
+                    if (ml != null && !ml.isFinal)
+                    {
+                        dlg.SwitchToAudioOnly();
+                        detail = "SwitchToAudioOnly";
+                    }
+                    else
+                    {
+                        dlg.Stop(true);
+                        detail = "Stop";
+                    }
+                    skipped = true;
+                }
+
+                Dictionary<string, object> res = new Dictionary<string, object>();
+                res["skipped"] = skipped;
+                res["action"] = detail;
+                res["momentState"] = GetMomentStateName(ml);
+                return res;
+            });
+
+            CoopBridgeServer.Register("memory.exit", delegate(Dictionary<string, object> p)
+            {
+                BookSync.ForceCloseBookForSceneChange();
+                Game.LoadExploringScene();
+                Dictionary<string, object> res = new Dictionary<string, object>();
+                res["requested"] = true;
+                res["isHost"] = SessionManager.IsHost;
+                res["connected"] = SessionManager.IsConnected;
+                return res;
+            });
+
+            CoopBridgeServer.Register("ghost.completeReveal", delegate(Dictionary<string, object> p)
+            {
+                string momentId = global::ObraDinnCoop.Bridge.SimpleJson.GetString(p, "momentId", string.Empty);
+                bool ok = CompleteGhostRevealLocally(momentId, true);
+                Dictionary<string, object> res = new Dictionary<string, object>();
+                res["completed"] = ok;
+                res["momentId"] = momentId;
+                return res;
+            });
+        }
+
+        // ---- Harmony Patches (discovered automatically by Plugin.PatchModule) ----
+
+        [HarmonyPatch(typeof(Game), "LoadMomentScene", new Type[] { typeof(string) })]
+        private static class Patch_LoadMomentScene
+        {
+            private static bool Prefix(string momentId)
+            {
+                if (ApplyGuard.IsActive || !IsSyncActive())
+                {
+                    return true;
+                }
+
+                if (SessionManager.IsHost)
+                {
+                    BroadcastSceneTransitionCommand(momentId, true);
+                    EmitToast("Entering " + momentId + "...");
+                    BookSync.ForceCloseBookForSceneChange();
+                    _lastLoadIssuedAt = Time.realtimeSinceStartup;
+                    return true;
+                }
+
+                SendSceneTransitionRequest(momentId, true, "LoadMomentScene");
+                return false;
+            }
+        }
+
+        [HarmonyPatch(typeof(Game), "LoadExploringScene")]
+        private static class Patch_LoadExploringScene
+        {
+            private static bool Prefix()
+            {
+                if (ApplyGuard.IsActive || !IsSyncActive())
+                {
+                    return true;
+                }
+
+                if (SessionManager.IsHost)
+                {
+                    BroadcastSceneTransitionCommand(ExploringToken, true);
+                    EmitToast("Returning to Ship...");
+                    BookSync.ForceCloseBookForSceneChange();
+                    _lastLoadIssuedAt = Time.realtimeSinceStartup;
+                    return true;
+                }
+
+                SendSceneTransitionRequest(ExploringToken, true, "LoadExploringScene");
+                return false;
+            }
+        }
+
+        [HarmonyPatch(typeof(Game), "LoadStartingShip")]
+        private static class Patch_LoadStartingShip
+        {
+            private static bool Prefix()
+            {
+                if (ApplyGuard.IsActive || !IsSyncActive())
+                {
+                    return true;
+                }
+
+                if (SessionManager.IsHost)
+                {
+                    BroadcastSceneTransitionCommand("Ship", true);
+                    EmitToast("Boarding Obra Dinn...");
+                    BookSync.ForceCloseBookForSceneChange();
+                    _lastLoadIssuedAt = Time.realtimeSinceStartup;
+                    return true;
+                }
+
+                return true;
+            }
+        }
+
+        [HarmonyPatch(typeof(MomentLogic), "StartEnterMoment", new Type[] { typeof(string), typeof(bool) })]
+        private static class Patch_StartEnterMoment
+        {
+            private static bool Prefix(string enterMomentId_, bool fast)
+            {
+                if (ApplyGuard.IsActive || !IsSyncActive())
+                {
+                    return true;
+                }
+
+                if (!SessionManager.IsHost)
+                {
+                    if (Game.IsValidScene(enterMomentId_))
+                    {
+                        SendSceneTransitionRequest(enterMomentId_, fast, "StartEnterMoment");
+                    }
+                    return false;
+                }
+
+                return true;
+            }
+        }
+
+        [HarmonyPatch(typeof(MomentLogic), "AddVisitCountToSaveData")]
+        private static class Patch_AddVisitCountToSaveData
+        {
+            private static void Postfix(MomentLogic __instance)
+            {
+                if (ApplyGuard.IsActive || !IsSyncActive() || __instance == null)
+                {
+                    return;
+                }
+                BroadcastMomentVisitUpdate(__instance.id);
+            }
+        }
+
+        [HarmonyPatch(typeof(MomentLogic), "StartPullCorpse", new Type[] { typeof(CorpseBox) })]
+        private static class Patch_StartPullCorpse
+        {
+            private static void Postfix(CorpseBox corpseBox)
+            {
+                if (ApplyGuard.IsActive || corpseBox == null)
+                {
+                    return;
+                }
+                string id = corpseBox.visitMomentId ?? string.Empty;
+                _pendingPullCorpseMomentId = id;
+                EmitToast("Pulling corpse: " + id);
+                FlightRecorder.Record("memory.pull.started", new Dictionary<string, object> { { "momentId", id } });
+            }
+        }
+
+        [HarmonyPatch(typeof(MomentLogic), "StartInception", new Type[] { typeof(CorpseBox) })]
+        private static class Patch_StartInception
+        {
+            private static void Postfix(CorpseBox corpseBox)
+            {
+                if (ApplyGuard.IsActive || corpseBox == null)
+                {
+                    return;
+                }
+                string id = corpseBox.visitMomentId ?? string.Empty;
+                EmitToast("Entering linked memory: " + id);
+                FlightRecorder.Record("memory.inception.started", new Dictionary<string, object> { { "momentId", id } });
+            }
+        }
+
+        [HarmonyPatch(typeof(GhostReveal), "Init")]
+        private static class Patch_GhostRevealInit
+        {
+            private static void Postfix(GhostReveal __instance, object __result)
+            {
+                if (__instance == null || __result == null || ApplyGuard.IsActive || !IsSyncActive())
+                {
+                    return;
+                }
+                ResolveReflection();
+                if (_fiInitResultTurnOn == null || _fiGhostMomentId == null)
+                {
+                    return;
+                }
+
+                try
+                {
+                    bool turnOn = (bool)_fiInitResultTurnOn.GetValue(__result);
+                    if (!turnOn)
+                    {
+                        return;
+                    }
+                    string momentId = _fiGhostMomentId.GetValue(__instance) as string;
+                    if (string.IsNullOrEmpty(momentId))
+                    {
+                        return;
+                    }
+                    _activeGhostRevealMomentId = momentId;
+                    if (SessionManager.IsHost)
+                    {
+                        BroadcastGhostRevealSync(momentId, GhostPhaseStart);
+                    }
+                    EmitToast("Ghost trail active: " + momentId);
+                }
+                catch (Exception ex)
+                {
+                    Plugin.LogWarning("GhostReveal.Init Postfix error: " + ex.Message);
+                }
+            }
+        }
+    }
+}

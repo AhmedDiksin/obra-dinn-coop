@@ -1,0 +1,1375 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using HarmonyLib;
+using ObraDinnCoop.Bridge;
+using ObraDinnCoop.Net;
+using UnityEngine;
+
+namespace ObraDinnCoop.Sync
+{
+    public static class BookSync
+    {
+        public static event Action<string> OnToast;
+
+        private const byte RevealKindPage = 1;
+        private const byte RevealKindChapter = 2;
+
+        private static bool _initialized;
+
+        // Cached reflection members for Book / Bookmark / BookSpec force-close and live refresh.
+        private static bool _bookReflectionResolved;
+        private static FieldInfo _fiBookAnim;
+        private static FieldInfo _fiAtomQueue;
+        private static FieldInfo _fiBookContent;
+        private static FieldInfo _fiSkipNextBagCloseSound;
+        private static FieldInfo _fiPageSpec;
+        private static FieldInfo _fiBookmark;
+        private static MethodInfo _miCloseAllPopupsInstantly;
+        private static MethodInfo _miCloseTopPopupInstantly;
+        private static MethodInfo _miAtomQueueClear;
+
+        private sealed class FaceSnapshotEntry
+        {
+            public string Id;
+            public string NameId;
+            public string FateId;
+            public bool MarkedCorrect;
+        }
+
+        private sealed class RevealPagesState
+        {
+            public string MomentId;
+            public string DisasterId;
+            public bool WasChartRevealed;
+        }
+
+        public static void Initialize()
+        {
+            if (_initialized)
+            {
+                return;
+            }
+            _initialized = true;
+
+            ResolveBookReflection();
+            Plugin.PatchModule(typeof(BookSync), "BookSync");
+
+            SessionManager.OnMessageReceived += HandleMessage;
+            SessionManager.OnSnapshotApplied += HandleSnapshotApplied;
+
+            RegisterBridgeVerbs();
+            Plugin.LogInfo("BookSync initialized.");
+        }
+
+        public static void Tick()
+        {
+            // No periodic work required; all state updates are event-driven.
+        }
+
+        public static void Shutdown()
+        {
+            if (!_initialized)
+            {
+                return;
+            }
+            _initialized = false;
+
+            SessionManager.OnMessageReceived -= HandleMessage;
+            SessionManager.OnSnapshotApplied -= HandleSnapshotApplied;
+        }
+
+        private static void EmitToast(string msg)
+        {
+            if (string.IsNullOrEmpty(msg))
+            {
+                return;
+            }
+            if (OnToast != null)
+            {
+                try
+                {
+                    OnToast(msg);
+                }
+                catch (Exception ex)
+                {
+                    Plugin.LogWarning("BookSync.OnToast listener error: " + ex.Message);
+                }
+            }
+        }
+
+        private static bool IsSyncActive()
+        {
+            return SessionManager.IsConnected && !CoopConfig.HasMutant("drop_book_sync");
+        }
+
+        private static void ResolveBookReflection()
+        {
+            if (_bookReflectionResolved)
+            {
+                return;
+            }
+            _bookReflectionResolved = true;
+
+            BindingFlags instNonPub = BindingFlags.Instance | BindingFlags.NonPublic;
+            Type bt = typeof(Book);
+
+            _fiBookAnim = bt.GetField("bookAnim", instNonPub);
+            _fiAtomQueue = bt.GetField("atomQueue", instNonPub);
+            _fiBookContent = bt.GetField("bookContent", instNonPub);
+            _fiSkipNextBagCloseSound = bt.GetField("skipNextBagCloseSound", instNonPub);
+            _fiPageSpec = bt.GetField("pageSpec", instNonPub);
+            _fiBookmark = bt.GetField("bookmark", instNonPub);
+            _miCloseAllPopupsInstantly = bt.GetMethod("CloseAllPopupsInstantly", instNonPub, null, new Type[] { typeof(bool) }, null);
+            _miCloseTopPopupInstantly = bt.GetMethod("CloseTopPopupInstantly", instNonPub, null, Type.EmptyTypes, null);
+
+            if (_fiAtomQueue != null && _fiAtomQueue.FieldType != null)
+            {
+                _miAtomQueueClear = _fiAtomQueue.FieldType.GetMethod("Clear", BindingFlags.Instance | BindingFlags.Public);
+            }
+        }
+
+        /// <summary>
+        /// Safely tears down an open/animating/tutorial Book before a forced scene transition.
+        /// </summary>
+        public static void ForceCloseBookForSceneChange()
+        {
+            ResolveBookReflection();
+            Book active = null;
+            try
+            {
+                active = Book.active;
+            }
+            catch
+            {
+                active = null;
+            }
+            if (active == null)
+            {
+                return;
+            }
+
+            try
+            {
+                BookAnim bookAnim = _fiBookAnim != null ? (_fiBookAnim.GetValue(active) as BookAnim) : null;
+                if (bookAnim != null)
+                {
+                    try { bookAnim.DisableAllTransitions(); } catch (Exception ex) { Plugin.LogWarning("ForceCloseBook DisableAllTransitions: " + ex.Message); }
+                }
+
+                if (_fiAtomQueue != null)
+                {
+                    object queueObj = _fiAtomQueue.GetValue(active);
+                    if (queueObj != null)
+                    {
+                        MethodInfo clearMi = _miAtomQueueClear ?? queueObj.GetType().GetMethod("Clear", BindingFlags.Instance | BindingFlags.Public);
+                        if (clearMi != null)
+                        {
+                            try { clearMi.Invoke(queueObj, null); } catch (Exception ex) { Plugin.LogWarning("ForceCloseBook atomQueue.Clear: " + ex.Message); }
+                        }
+                    }
+                }
+
+                if (_fiBookContent != null)
+                {
+                    BookContent bookContent = _fiBookContent.GetValue(active) as BookContent;
+                    if (bookContent != null && bookContent.mod != null)
+                    {
+                        try { bookContent.mod.Reset(); } catch (Exception ex) { Plugin.LogWarning("ForceCloseBook mod.Reset: " + ex.Message); }
+                    }
+                }
+
+                if (bookAnim != null)
+                {
+                    try
+                    {
+                        if (bookAnim.isPlaying)
+                        {
+                            bookAnim.EndInstantly();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Plugin.LogWarning("ForceCloseBook EndInstantly: " + ex.Message);
+                    }
+                }
+
+                if (_fiSkipNextBagCloseSound != null)
+                {
+                    try { _fiSkipNextBagCloseSound.SetValue(active, true); } catch (Exception ex) { Plugin.LogWarning("ForceCloseBook skipNextBagCloseSound: " + ex.Message); }
+                }
+
+                if (_miCloseAllPopupsInstantly != null)
+                {
+                    try { _miCloseAllPopupsInstantly.Invoke(active, new object[] { false }); } catch (Exception ex) { Plugin.LogWarning("ForceCloseBook CloseAllPopupsInstantly: " + ex.Message); }
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogWarning("ForceCloseBookForSceneChange failed safely: " + ex.Message);
+            }
+        }
+
+        private static bool IsBookOpen()
+        {
+            return Book.active != null && Book.active.isActiveAndEnabled;
+        }
+
+        private static void CloseStaleListPanel()
+        {
+            ResolveBookReflection();
+            if (!IsBookOpen())
+            {
+                return;
+            }
+            try
+            {
+                Popup top = Book.active.topPopup;
+                if (top != null && top.name == "ListPanel" && _miCloseTopPopupInstantly != null)
+                {
+                    _miCloseTopPopupInstantly.Invoke(Book.active, null);
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogWarning("CloseStaleListPanel error: " + ex.Message);
+            }
+        }
+
+        private static void RefreshOpenBook(bool closeStaleListPanel)
+        {
+            if (!IsBookOpen())
+            {
+                return;
+            }
+            try
+            {
+                if (closeStaleListPanel)
+                {
+                    CloseStaleListPanel();
+                }
+                Book.active.RefreshAll();
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogWarning("RefreshOpenBook error: " + ex.Message);
+            }
+        }
+
+        private static void ApplyBookmarkToCache(string crewId)
+        {
+            ResolveBookReflection();
+            string normalized = crewId ?? string.Empty;
+
+            if (SaveData.it != null && SaveData.it.general != null)
+            {
+                SaveData.it.general.bookBookmarkedCrewId = normalized;
+            }
+
+            if (Book.active == null || _fiBookmark == null)
+            {
+                return;
+            }
+
+            try
+            {
+                Bookmark bm = _fiBookmark.GetValue(Book.active) as Bookmark;
+                if (bm == null)
+                {
+                    return;
+                }
+                if (string.IsNullOrEmpty(normalized))
+                {
+                    bm.Clear();
+                }
+                else
+                {
+                    bm.MarkCrewMember(normalized);
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogWarning("ApplyBookmarkToCache error: " + ex.Message);
+            }
+        }
+
+        private static bool IsRealCrewId(string id)
+        {
+            if (string.IsNullOrEmpty(id) || id == "unknown" || id.StartsWith("?", StringComparison.Ordinal))
+            {
+                return false;
+            }
+            return Manifest.it != null && Manifest.it.GetCrew(id) != null;
+        }
+
+        private static void ClearDuplicateNameOnOtherUnlockedFaces(
+            string ownerFaceId,
+            string assignedNameId,
+            Dictionary<string, CanonicalSnapshot.FaceEntry> modifiedMap)
+        {
+            if (!IsRealCrewId(assignedNameId) || SaveData.it == null || Manifest.it == null)
+            {
+                return;
+            }
+
+            int count = Manifest.it.crewCount;
+            for (int i = 0; i < count; i++)
+            {
+                string otherId = Manifest.it.GetCrewId(i);
+                if (string.IsNullOrEmpty(otherId) || otherId == ownerFaceId)
+                {
+                    continue;
+                }
+                SaveData.FaceData other = SaveData.it.face[otherId];
+                if (other == null || other.markedCorrect)
+                {
+                    continue;
+                }
+                string otherNorm = CanonicalState.NormalizeId(other.nameId);
+                if (otherNorm == assignedNameId)
+                {
+                    other.nameId = "unknown";
+                    if (modifiedMap != null)
+                    {
+                        CanonicalSnapshot.FaceEntry me = new CanonicalSnapshot.FaceEntry();
+                        me.Id = otherId;
+                        me.NameId = "unknown";
+                        me.FateId = CanonicalState.NormalizeId(other.fateId);
+                        me.MarkedCorrect = false;
+                        modifiedMap[otherId] = me;
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Pure headless fate validation replicating FateEditor.UpdateFateGuesses logic
+        /// (including the 2-fate threshold when zoneUnsolvedCount is 4 or 2).
+        /// Safe to run even when Book.active == null.
+        /// </summary>
+        private static List<string> ValidateAndLockFatesHeadless(
+            string recentlyEditedFaceId,
+            bool saveOnHost)
+        {
+            List<string> locked = new List<string>();
+            if (SaveData.it == null || Manifest.it == null || Story.it == null)
+            {
+                return locked;
+            }
+
+            List<string> candidates = new List<string>();
+            int crewCount = Manifest.it.crewCount;
+            for (int i = 0; i < crewCount; i++)
+            {
+                string crewId = Manifest.it.GetCrewId(i);
+                SaveData.FaceDataRo faceRo = SaveData.it.faceRo[crewId];
+                if (faceRo != null && !faceRo.markedCorrect)
+                {
+                    if (faceRo.id == faceRo.nameId && Manifest.it.IsCorrectFate(faceRo.id, faceRo.fateId))
+                    {
+                        candidates.Add(faceRo.id);
+                    }
+                }
+            }
+
+            Story.Zone zone = (SaveData.it.general.era != 3) ? Story.Zone.Ship : Story.Zone.Office;
+            int zoneUnsolvedCount = SaveData.it.GetZoneUnsolvedCount(zone);
+            int threshold = 3;
+            if (zoneUnsolvedCount == 4 || zoneUnsolvedCount == 2)
+            {
+                threshold = 2;
+            }
+
+            if (candidates.Count >= threshold)
+            {
+                candidates = candidates.GetRange(0, threshold);
+            }
+
+            if (candidates.Count == threshold)
+            {
+                candidates.Sort(delegate(string a, string b)
+                {
+                    if (a == recentlyEditedFaceId) return -1;
+                    if (b == recentlyEditedFaceId) return 1;
+                    return 0;
+                });
+
+                int correctBefore = SaveData.it.GetNumFatesCorrect();
+                int disasterBitsBefore = SaveData.it.GetDisasterSolvedBits();
+
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    string lockId = candidates[i];
+                    SaveData.FaceData fd = SaveData.it.face[lockId];
+                    if (fd != null)
+                    {
+                        fd.markedCorrect = true;
+                        locked.Add(lockId);
+                    }
+                }
+
+                int disasterBitsAfter = SaveData.it.GetDisasterSolvedBits();
+                for (int j = 0; j < Story.it.disasterCount; j++)
+                {
+                    Story.Disaster disaster = Story.it.GetDisaster(j);
+                    int bit = 1 << j;
+                    if ((disasterBitsBefore & bit) == 0 && (disasterBitsAfter & bit) != 0)
+                    {
+                        try { Awards.Give(disaster.solvedAwardId); } catch { }
+                    }
+                }
+
+                int correctAfter = SaveData.it.GetNumFatesCorrect();
+                if (correctBefore < 6 && correctAfter >= 6) { try { Awards.Give(Awards.Id.Any6); } catch { } }
+                if (correctBefore < 15 && correctAfter >= 15) { try { Awards.Give(Awards.Id.Any15); } catch { } }
+                if (correctBefore < 30 && correctAfter >= 30) { try { Awards.Give(Awards.Id.Any30); } catch { } }
+                if (correctBefore < 45 && correctAfter >= 45) { try { Awards.Give(Awards.Id.Any45); } catch { } }
+
+                if (saveOnHost)
+                {
+                    try { Game.SaveActive(Game.SaveMilestone.CorrectFates); } catch { }
+                }
+            }
+            else if (saveOnHost)
+            {
+                try { Game.SaveActive(Game.SaveMilestone.EditFate); } catch { }
+            }
+
+            return locked;
+        }
+
+        private static List<FaceSnapshotEntry> SnapshotAllFaces()
+        {
+            if (SaveData.it == null || Manifest.it == null)
+            {
+                return null;
+            }
+            int count = Manifest.it.crewCount;
+            List<FaceSnapshotEntry> list = new List<FaceSnapshotEntry>(count);
+            for (int i = 0; i < count; i++)
+            {
+                string crewId = Manifest.it.GetCrewId(i);
+                SaveData.FaceDataRo f = SaveData.it.faceRo[crewId];
+                FaceSnapshotEntry entry = new FaceSnapshotEntry();
+                entry.Id = crewId;
+                entry.NameId = CanonicalState.NormalizeId(f != null ? f.nameId : null);
+                entry.FateId = CanonicalState.NormalizeId(f != null ? f.fateId : null);
+                entry.MarkedCorrect = f != null && f.markedCorrect;
+                list.Add(entry);
+            }
+            return list;
+        }
+
+        private static void WriteFaceEntry(BinaryWriter bw, CanonicalSnapshot.FaceEntry f)
+        {
+            bw.Write(f.Id ?? string.Empty);
+            bw.Write(CanonicalState.NormalizeId(f.NameId));
+            bw.Write(CanonicalState.NormalizeId(f.FateId));
+            bw.Write(f.MarkedCorrect);
+        }
+
+        private static CanonicalSnapshot.FaceEntry ReadFaceEntry(BinaryReader br)
+        {
+            CanonicalSnapshot.FaceEntry f = new CanonicalSnapshot.FaceEntry();
+            f.Id = br.ReadString();
+            f.NameId = CanonicalState.NormalizeId(br.ReadString());
+            f.FateId = CanonicalState.NormalizeId(br.ReadString());
+            f.MarkedCorrect = br.ReadBoolean();
+            return f;
+        }
+
+        private static void BroadcastFateState(
+            uint revision,
+            string recentlyEditedFaceId,
+            List<CanonicalSnapshot.FaceEntry> changedFaces,
+            List<string> newlyLockedIds)
+        {
+            if (!IsSyncActive())
+            {
+                return;
+            }
+
+            byte[] payload = Protocol.EncodePayload(delegate(BinaryWriter bw)
+            {
+                bw.Write(revision);
+                bw.Write(recentlyEditedFaceId ?? string.Empty);
+                bw.Write((ushort)(changedFaces != null ? changedFaces.Count : 0));
+                if (changedFaces != null)
+                {
+                    for (int i = 0; i < changedFaces.Count; i++)
+                    {
+                        WriteFaceEntry(bw, changedFaces[i]);
+                    }
+                }
+                bw.Write((ushort)(newlyLockedIds != null ? newlyLockedIds.Count : 0));
+                if (newlyLockedIds != null)
+                {
+                    for (int i = 0; i < newlyLockedIds.Count; i++)
+                    {
+                        bw.Write(newlyLockedIds[i] ?? string.Empty);
+                    }
+                }
+            });
+
+            SessionManager.SendReliable(MsgType.FateStateBroadcast, payload);
+
+            Dictionary<string, object> info = new Dictionary<string, object>();
+            info["revision"] = (int)revision;
+            info["changed"] = changedFaces != null ? changedFaces.Count : 0;
+            info["locked"] = newlyLockedIds != null ? newlyLockedIds.Count : 0;
+            info["recent"] = recentlyEditedFaceId ?? string.Empty;
+            FlightRecorder.Record("book.fate.broadcast", info);
+        }
+
+        private static void SendFateEditRequest(
+            string recentlyEditedFaceId,
+            List<CanonicalSnapshot.FaceEntry> changedFaces)
+        {
+            if (!IsSyncActive())
+            {
+                return;
+            }
+
+            byte[] payload = Protocol.EncodePayload(delegate(BinaryWriter bw)
+            {
+                bw.Write(recentlyEditedFaceId ?? string.Empty);
+                bw.Write((ushort)(changedFaces != null ? changedFaces.Count : 0));
+                if (changedFaces != null)
+                {
+                    for (int i = 0; i < changedFaces.Count; i++)
+                    {
+                        WriteFaceEntry(bw, changedFaces[i]);
+                    }
+                }
+            });
+
+            SessionManager.SendReliable(MsgType.FateEditRequest, payload);
+
+            Dictionary<string, object> info = new Dictionary<string, object>();
+            info["changed"] = changedFaces != null ? changedFaces.Count : 0;
+            info["recent"] = recentlyEditedFaceId ?? string.Empty;
+            FlightRecorder.Record("book.fate.request", info);
+        }
+
+        private static void BroadcastBookmark(string crewId)
+        {
+            if (!IsSyncActive())
+            {
+                return;
+            }
+            string val = crewId ?? string.Empty;
+            byte[] payload = Protocol.EncodePayload(delegate(BinaryWriter bw)
+            {
+                bw.Write(val);
+            });
+            SessionManager.SendReliable(MsgType.BookmarkUpdate, payload);
+            FlightRecorder.Record("book.bookmark.sent", new Dictionary<string, object> { { "crewId", val } });
+        }
+
+        private static void BroadcastBookReveal(byte kind, string id)
+        {
+            if (!IsSyncActive() || string.IsNullOrEmpty(id))
+            {
+                return;
+            }
+            byte[] payload = Protocol.EncodePayload(delegate(BinaryWriter bw)
+            {
+                bw.Write(kind);
+                bw.Write(id);
+            });
+            SessionManager.SendReliable(MsgType.BookRevealUpdate, payload);
+            FlightRecorder.Record("book.reveal.sent", new Dictionary<string, object>
+            {
+                { "kind", (int)kind },
+                { "id", id }
+            });
+        }
+
+        private static void HandleMessage(MsgType msgType, BinaryReader br)
+        {
+            if (CoopConfig.HasMutant("drop_book_sync"))
+            {
+                return;
+            }
+
+            switch (msgType)
+            {
+                case MsgType.FateEditRequest:
+                    HandleFateEditRequest(br);
+                    break;
+                case MsgType.FateStateBroadcast:
+                    HandleFateStateBroadcast(br);
+                    break;
+                case MsgType.BookmarkUpdate:
+                    HandleBookmarkUpdate(br);
+                    break;
+                case MsgType.BookRevealUpdate:
+                    HandleBookRevealUpdate(br);
+                    break;
+            }
+        }
+
+        private static void HandleFateEditRequest(BinaryReader br)
+        {
+            if (!SessionManager.IsHost || SaveData.it == null)
+            {
+                return;
+            }
+
+            string recentlyEditedFaceId = br.ReadString();
+            int count = br.ReadUInt16();
+            List<CanonicalSnapshot.FaceEntry> incoming = new List<CanonicalSnapshot.FaceEntry>(count);
+            for (int i = 0; i < count; i++)
+            {
+                incoming.Add(ReadFaceEntry(br));
+            }
+
+            Dictionary<string, CanonicalSnapshot.FaceEntry> modifiedMap =
+                new Dictionary<string, CanonicalSnapshot.FaceEntry>(StringComparer.Ordinal);
+            List<string> newlyLockedIds = new List<string>();
+
+            using (ApplyGuard.Enter())
+            {
+                for (int i = 0; i < incoming.Count; i++)
+                {
+                    CanonicalSnapshot.FaceEntry fe = incoming[i];
+                    if (string.IsNullOrEmpty(fe.Id))
+                    {
+                        continue;
+                    }
+                    SaveData.FaceData local = SaveData.it.face[fe.Id];
+                    if (local == null || local.markedCorrect)
+                    {
+                        // Monotone lock invariant: never overwrite or un-lock a confirmed fate.
+                        continue;
+                    }
+
+                    string oldName = CanonicalState.NormalizeId(local.nameId);
+                    string newName = CanonicalState.NormalizeId(fe.NameId);
+                    string newFate = CanonicalState.NormalizeId(fe.FateId);
+
+                    if (newName != oldName && IsRealCrewId(newName))
+                    {
+                        ClearDuplicateNameOnOtherUnlockedFaces(fe.Id, newName, modifiedMap);
+                    }
+
+                    local.nameId = newName;
+                    local.fateId = newFate;
+
+                    CanonicalSnapshot.FaceEntry updated = new CanonicalSnapshot.FaceEntry();
+                    updated.Id = fe.Id;
+                    updated.NameId = newName;
+                    updated.FateId = newFate;
+                    updated.MarkedCorrect = local.markedCorrect;
+                    modifiedMap[fe.Id] = updated;
+                }
+
+                newlyLockedIds = ValidateAndLockFatesHeadless(recentlyEditedFaceId, true);
+                for (int i = 0; i < newlyLockedIds.Count; i++)
+                {
+                    string lockId = newlyLockedIds[i];
+                    SaveData.FaceData local = SaveData.it.face[lockId];
+                    if (local != null)
+                    {
+                        ClearDuplicateNameOnOtherUnlockedFaces(lockId, lockId, modifiedMap);
+                        CanonicalSnapshot.FaceEntry lockedEntry = new CanonicalSnapshot.FaceEntry();
+                        lockedEntry.Id = lockId;
+                        lockedEntry.NameId = CanonicalState.NormalizeId(local.nameId);
+                        lockedEntry.FateId = CanonicalState.NormalizeId(local.fateId);
+                        lockedEntry.MarkedCorrect = true;
+                        modifiedMap[lockId] = lockedEntry;
+                    }
+                }
+
+                RefreshOpenBook(newlyLockedIds.Count > 0);
+            }
+
+            List<CanonicalSnapshot.FaceEntry> outFaces = new List<CanonicalSnapshot.FaceEntry>(modifiedMap.Values);
+            SessionManager.FateRevision = SessionManager.FateRevision + 1;
+            BroadcastFateState(SessionManager.FateRevision, recentlyEditedFaceId, outFaces, newlyLockedIds);
+
+            if (newlyLockedIds.Count > 0)
+            {
+                string toast = "Confirmed " + newlyLockedIds.Count + " fate(s)!";
+                EmitToast(toast);
+                FlightRecorder.Record("book.fate.locked", new Dictionary<string, object>
+                {
+                    { "count", newlyLockedIds.Count },
+                    { "revision", (int)SessionManager.FateRevision }
+                });
+            }
+            else if (outFaces.Count > 0)
+            {
+                EmitToast("Partner updated fate: " + (recentlyEditedFaceId ?? outFaces[0].Id));
+            }
+        }
+
+        private static void HandleFateStateBroadcast(BinaryReader br)
+        {
+            if (SessionManager.IsHost || SaveData.it == null)
+            {
+                return;
+            }
+
+            uint revision = br.ReadUInt32();
+            string recentlyEditedFaceId = br.ReadString();
+            int faceCount = br.ReadUInt16();
+            List<CanonicalSnapshot.FaceEntry> incoming = new List<CanonicalSnapshot.FaceEntry>(faceCount);
+            for (int i = 0; i < faceCount; i++)
+            {
+                incoming.Add(ReadFaceEntry(br));
+            }
+            int lockCount = br.ReadUInt16();
+            List<string> lockIds = new List<string>(lockCount);
+            for (int i = 0; i < lockCount; i++)
+            {
+                lockIds.Add(br.ReadString());
+            }
+
+            if (revision < SessionManager.FateRevision)
+            {
+                Plugin.LogInfo("Ignoring stale FateStateBroadcast rev=" + revision + " < " + SessionManager.FateRevision);
+                return;
+            }
+            SessionManager.FateRevision = revision;
+
+            List<string> newlyLockedLocal = new List<string>();
+            using (ApplyGuard.Enter())
+            {
+                for (int i = 0; i < incoming.Count; i++)
+                {
+                    CanonicalSnapshot.FaceEntry fe = incoming[i];
+                    if (string.IsNullOrEmpty(fe.Id))
+                    {
+                        continue;
+                    }
+                    SaveData.FaceData local = SaveData.it.face[fe.Id];
+                    if (local == null)
+                    {
+                        continue;
+                    }
+                    if (local.markedCorrect && !fe.MarkedCorrect)
+                    {
+                        // Monotone lock invariant.
+                        continue;
+                    }
+
+                    bool wasLocked = local.markedCorrect;
+                    string normName = CanonicalState.NormalizeId(fe.NameId);
+                    string normFate = CanonicalState.NormalizeId(fe.FateId);
+
+                    if (!wasLocked && fe.MarkedCorrect)
+                    {
+                        ClearDuplicateNameOnOtherUnlockedFaces(fe.Id, fe.Id, null);
+                    }
+                    else if (!local.markedCorrect && IsRealCrewId(normName))
+                    {
+                        string oldName = CanonicalState.NormalizeId(local.nameId);
+                        if (oldName != normName)
+                        {
+                            ClearDuplicateNameOnOtherUnlockedFaces(fe.Id, normName, null);
+                        }
+                    }
+
+                    local.nameId = normName;
+                    local.fateId = normFate;
+                    if (fe.MarkedCorrect)
+                    {
+                        local.markedCorrect = true;
+                        if (!wasLocked && !newlyLockedLocal.Contains(fe.Id))
+                        {
+                            newlyLockedLocal.Add(fe.Id);
+                        }
+                    }
+                }
+
+                for (int i = 0; i < lockIds.Count; i++)
+                {
+                    string lid = lockIds[i];
+                    if (string.IsNullOrEmpty(lid)) continue;
+                    SaveData.FaceData local = SaveData.it.face[lid];
+                    if (local != null)
+                    {
+                        bool wasLocked = local.markedCorrect;
+                        local.markedCorrect = true;
+                        ClearDuplicateNameOnOtherUnlockedFaces(lid, lid, null);
+                        if (!wasLocked && !newlyLockedLocal.Contains(lid))
+                        {
+                            newlyLockedLocal.Add(lid);
+                        }
+                    }
+                }
+
+                RefreshOpenBook(newlyLockedLocal.Count > 0 || lockIds.Count > 0);
+            }
+
+            FlightRecorder.Record("book.fate.applied", new Dictionary<string, object>
+            {
+                { "revision", (int)revision },
+                { "changed", incoming.Count },
+                { "newlyLocked", newlyLockedLocal.Count },
+                { "recent", recentlyEditedFaceId ?? string.Empty }
+            });
+
+            if (newlyLockedLocal.Count > 0)
+            {
+                EmitToast("Confirmed " + newlyLockedLocal.Count + " fate(s)!");
+            }
+            else if (incoming.Count > 0)
+            {
+                EmitToast("Partner updated fate: " + (recentlyEditedFaceId ?? incoming[0].Id));
+            }
+        }
+
+        private static void HandleBookmarkUpdate(BinaryReader br)
+        {
+            string crewId = br.ReadString();
+            using (ApplyGuard.Enter())
+            {
+                ApplyBookmarkToCache(crewId);
+                RefreshOpenBook(false);
+            }
+            FlightRecorder.Record("book.bookmark.applied", new Dictionary<string, object> { { "crewId", crewId ?? string.Empty } });
+        }
+
+        private static void HandleBookRevealUpdate(BinaryReader br)
+        {
+            byte kind = br.ReadByte();
+            string id = br.ReadString();
+            if (SaveData.it == null || string.IsNullOrEmpty(id))
+            {
+                return;
+            }
+
+            using (ApplyGuard.Enter())
+            {
+                if (kind == RevealKindPage)
+                {
+                    SaveData.MomentData md = SaveData.it.moment[id];
+                    if (md != null)
+                    {
+                        md.revealedPageInBook = true;
+                    }
+                    if (Story.it != null)
+                    {
+                        Story.Moment moment = Story.it.GetMoment(id);
+                        if (moment != null && moment.disaster != null)
+                        {
+                            SaveData.DisasterData dd = SaveData.it.disaster[moment.disaster.id];
+                            if (dd != null)
+                            {
+                                dd.revealedChartInBook = true;
+                            }
+                        }
+                    }
+                }
+                else if (kind == RevealKindChapter)
+                {
+                    SaveData.DisasterData dd = SaveData.it.disaster[id];
+                    if (dd != null)
+                    {
+                        dd.revealedChartInBook = true;
+                        dd.revealedDisappearancesInBook = true;
+                    }
+                }
+
+                RefreshOpenBook(false);
+            }
+
+            FlightRecorder.Record("book.reveal.applied", new Dictionary<string, object>
+            {
+                { "kind", (int)kind },
+                { "id", id }
+            });
+        }
+
+        private static void HandleSnapshotApplied(CanonicalSnapshot snap)
+        {
+            if (snap == null)
+            {
+                return;
+            }
+            using (ApplyGuard.Enter())
+            {
+                ApplyBookmarkToCache(snap.BookmarkCrewId);
+                RefreshOpenBook(true);
+            }
+        }
+
+        private static void RegisterBridgeVerbs()
+        {
+            CoopBridgeServer.Register("book.open", delegate(Dictionary<string, object> p)
+            {
+                if (Game.instance == null)
+                {
+                    throw new InvalidOperationException("No active Game instance");
+                }
+                Game.instance.ShowBook();
+                Dictionary<string, object> d = new Dictionary<string, object>();
+                d["requested"] = true;
+                d["open"] = IsBookOpen();
+                return d;
+            });
+
+            CoopBridgeServer.Register("book.close", delegate(Dictionary<string, object> p)
+            {
+                bool force = global::ObraDinnCoop.Bridge.SimpleJson.GetBool(p, "force", false);
+                bool closed = false;
+                if (force)
+                {
+                    ForceCloseBookForSceneChange();
+                    if (Game.instance != null)
+                    {
+                        Game.instance.DebugActivatePlayScene();
+                        closed = true;
+                    }
+                }
+                else if (Game.instance != null)
+                {
+                    closed = Game.instance.CloseBook();
+                }
+
+                Dictionary<string, object> d = new Dictionary<string, object>();
+                d["closed"] = closed;
+                d["forced"] = force;
+                d["open"] = IsBookOpen();
+                return d;
+            });
+
+            CoopBridgeServer.Register("book.getState", delegate(Dictionary<string, object> p)
+            {
+                bool full = global::ObraDinnCoop.Bridge.SimpleJson.GetBool(p, "full", false);
+                bool open = IsBookOpen();
+                string pageId = string.Empty;
+                string templateId = string.Empty;
+                bool inAnim = false;
+                string topPopup = string.Empty;
+
+                if (open)
+                {
+                    ResolveBookReflection();
+                    inAnim = Book.active.inAnim;
+                    if (Book.active.topPopup != null)
+                    {
+                        topPopup = Book.active.topPopup.name ?? string.Empty;
+                    }
+                    if (_fiPageSpec != null)
+                    {
+                        BookSpec.PageSpec ps = _fiPageSpec.GetValue(Book.active) as BookSpec.PageSpec;
+                        if (ps != null)
+                        {
+                            pageId = ps.id ?? string.Empty;
+                            templateId = ps.templateId.ToString();
+                        }
+                    }
+                }
+
+                string bookmark = string.Empty;
+                int solvedCount = 0;
+                int zoneUnsolvedCount = 0;
+                List<object> nonUnknownFaces = new List<object>();
+                List<object> allFaces = full ? new List<object>() : null;
+
+                if (SaveData.it != null)
+                {
+                    if (SaveData.it.general != null)
+                    {
+                        bookmark = SaveData.it.general.bookBookmarkedCrewId ?? string.Empty;
+                    }
+                    Story.Zone zone = (SaveData.it.general != null && SaveData.it.general.era == 3)
+                        ? Story.Zone.Office
+                        : Story.Zone.Ship;
+                    try
+                    {
+                        zoneUnsolvedCount = SaveData.it.GetZoneUnsolvedCount(zone);
+                    }
+                    catch
+                    {
+                    }
+
+                    if (Manifest.it != null)
+                    {
+                        List<string> crewIds = new List<string>();
+                        foreach (Manifest.Crew c in Manifest.it.IterateCrews())
+                        {
+                            if (c != null && !string.IsNullOrEmpty(c.id))
+                            {
+                                crewIds.Add(c.id);
+                            }
+                        }
+                        crewIds.Sort(StringComparer.Ordinal);
+                        for (int i = 0; i < crewIds.Count; i++)
+                        {
+                            string cid = crewIds[i];
+                            SaveData.FaceDataRo f = SaveData.it.faceRo[cid];
+                            string n = CanonicalState.NormalizeId(f != null ? f.nameId : null);
+                            string fa = CanonicalState.NormalizeId(f != null ? f.fateId : null);
+                            bool locked = f != null && f.markedCorrect;
+                            if (locked) solvedCount++;
+
+                            Dictionary<string, object> fd = new Dictionary<string, object>();
+                            fd["id"] = cid;
+                            fd["nameId"] = n;
+                            fd["fateId"] = fa;
+                            fd["markedCorrect"] = locked;
+
+                            if (full)
+                            {
+                                allFaces.Add(fd);
+                            }
+                            if (n != "unknown" || fa != "unknown" || locked)
+                            {
+                                nonUnknownFaces.Add(fd);
+                            }
+                        }
+                    }
+                }
+
+                Dictionary<string, object> res = new Dictionary<string, object>();
+                res["open"] = open;
+                res["pageId"] = pageId;
+                res["templateId"] = templateId;
+                res["inAnim"] = inAnim;
+                res["topPopup"] = topPopup;
+                res["bookmark"] = bookmark;
+                res["solvedCount"] = solvedCount;
+                res["zoneUnsolvedCount"] = zoneUnsolvedCount;
+                res["fateRevision"] = (int)SessionManager.FateRevision;
+                res["nonUnknownFaces"] = nonUnknownFaces;
+                if (full)
+                {
+                    res["faces"] = allFaces;
+                }
+                return res;
+            });
+
+            CoopBridgeServer.Register("book.setFate", delegate(Dictionary<string, object> p)
+            {
+                if (SaveData.it == null)
+                {
+                    throw new InvalidOperationException("SaveData not available");
+                }
+                string faceId = global::ObraDinnCoop.Bridge.SimpleJson.GetString(p, "faceId", string.Empty);
+                if (string.IsNullOrEmpty(faceId))
+                {
+                    throw new ArgumentException("Missing faceId");
+                }
+                SaveData.FaceData local = SaveData.it.face[faceId];
+                if (local == null)
+                {
+                    throw new ArgumentException("Unknown faceId: " + faceId);
+                }
+
+                bool hasName = p != null && p.ContainsKey("nameId") && p["nameId"] != null;
+                bool hasFate = p != null && p.ContainsKey("fateId") && p["fateId"] != null;
+
+                Dictionary<string, CanonicalSnapshot.FaceEntry> modifiedMap =
+                    new Dictionary<string, CanonicalSnapshot.FaceEntry>(StringComparer.Ordinal);
+                List<string> newlyLocked = new List<string>();
+
+                if (!local.markedCorrect)
+                {
+                    using (ApplyGuard.Enter())
+                    {
+                        if (hasName)
+                        {
+                            string newName = CanonicalState.NormalizeId(global::ObraDinnCoop.Bridge.SimpleJson.GetString(p, "nameId", "unknown"));
+                            if (IsRealCrewId(newName))
+                            {
+                                ClearDuplicateNameOnOtherUnlockedFaces(faceId, newName, modifiedMap);
+                            }
+                            local.nameId = newName;
+                        }
+                        if (hasFate)
+                        {
+                            local.fateId = CanonicalState.NormalizeId(global::ObraDinnCoop.Bridge.SimpleJson.GetString(p, "fateId", "unknown"));
+                        }
+
+                        CanonicalSnapshot.FaceEntry edited = new CanonicalSnapshot.FaceEntry();
+                        edited.Id = faceId;
+                        edited.NameId = CanonicalState.NormalizeId(local.nameId);
+                        edited.FateId = CanonicalState.NormalizeId(local.fateId);
+                        edited.MarkedCorrect = local.markedCorrect;
+                        modifiedMap[faceId] = edited;
+
+                        bool runValidation = !SessionManager.IsConnected || SessionManager.IsHost || CoopConfig.HasMutant("drop_book_sync");
+                        if (runValidation)
+                        {
+                            newlyLocked = ValidateAndLockFatesHeadless(faceId, SessionManager.IsHost || !SessionManager.IsConnected);
+                            for (int i = 0; i < newlyLocked.Count; i++)
+                            {
+                                string lid = newlyLocked[i];
+                                SaveData.FaceData lf = SaveData.it.face[lid];
+                                if (lf != null)
+                                {
+                                    ClearDuplicateNameOnOtherUnlockedFaces(lid, lid, modifiedMap);
+                                    CanonicalSnapshot.FaceEntry le = new CanonicalSnapshot.FaceEntry();
+                                    le.Id = lid;
+                                    le.NameId = CanonicalState.NormalizeId(lf.nameId);
+                                    le.FateId = CanonicalState.NormalizeId(lf.fateId);
+                                    le.MarkedCorrect = true;
+                                    modifiedMap[lid] = le;
+                                }
+                            }
+                        }
+
+                        RefreshOpenBook(newlyLocked.Count > 0);
+                    }
+
+                    if (IsSyncActive())
+                    {
+                        List<CanonicalSnapshot.FaceEntry> outList = new List<CanonicalSnapshot.FaceEntry>(modifiedMap.Values);
+                        if (SessionManager.IsHost)
+                        {
+                            SessionManager.FateRevision = SessionManager.FateRevision + 1;
+                            BroadcastFateState(SessionManager.FateRevision, faceId, outList, newlyLocked);
+                        }
+                        else
+                        {
+                            SendFateEditRequest(faceId, outList);
+                        }
+                    }
+
+                    if (newlyLocked.Count > 0)
+                    {
+                        EmitToast("Confirmed " + newlyLocked.Count + " fate(s)!");
+                    }
+                }
+
+                Dictionary<string, object> res = new Dictionary<string, object>();
+                res["faceId"] = faceId;
+                res["nameId"] = CanonicalState.NormalizeId(local.nameId);
+                res["fateId"] = CanonicalState.NormalizeId(local.fateId);
+                res["markedCorrect"] = local.markedCorrect;
+                res["newlyLockedIds"] = newlyLocked;
+                res["fateRevision"] = (int)SessionManager.FateRevision;
+                res["isHost"] = SessionManager.IsHost;
+                return res;
+            });
+
+            CoopBridgeServer.Register("book.setBookmark", delegate(Dictionary<string, object> p)
+            {
+                string crewId = global::ObraDinnCoop.Bridge.SimpleJson.GetString(p, "crewId", string.Empty);
+                using (ApplyGuard.Enter())
+                {
+                    ApplyBookmarkToCache(crewId);
+                    RefreshOpenBook(false);
+                }
+                if (IsSyncActive())
+                {
+                    BroadcastBookmark(crewId);
+                }
+                Dictionary<string, object> res = new Dictionary<string, object>();
+                res["bookmark"] = crewId ?? string.Empty;
+                return res;
+            });
+        }
+
+        // ---- Harmony Patches (discovered automatically by Plugin.PatchModule) ----
+
+        [HarmonyPatch(typeof(FateEditor), "UpdateFateGuesses", new Type[] { typeof(Book), typeof(string) })]
+        private static class Patch_UpdateFateGuesses
+        {
+            private static void Prefix(out List<FaceSnapshotEntry> __state)
+            {
+                __state = null;
+                if (ApplyGuard.IsActive || !IsSyncActive())
+                {
+                    return;
+                }
+                try
+                {
+                    __state = SnapshotAllFaces();
+                }
+                catch (Exception ex)
+                {
+                    Plugin.LogWarning("BookSync UpdateFateGuesses Prefix error: " + ex.Message);
+                }
+            }
+
+            private static void Postfix(string recentlyEditedFaceId, List<FaceSnapshotEntry> __state)
+            {
+                if (__state == null || ApplyGuard.IsActive || !IsSyncActive() || SaveData.it == null)
+                {
+                    return;
+                }
+                try
+                {
+                    List<CanonicalSnapshot.FaceEntry> changed = new List<CanonicalSnapshot.FaceEntry>();
+                    List<string> newlyLocked = new List<string>();
+
+                    for (int i = 0; i < __state.Count; i++)
+                    {
+                        FaceSnapshotEntry before = __state[i];
+                        SaveData.FaceDataRo after = SaveData.it.faceRo[before.Id];
+                        if (after == null)
+                        {
+                            continue;
+                        }
+                        string afterName = CanonicalState.NormalizeId(after.nameId);
+                        string afterFate = CanonicalState.NormalizeId(after.fateId);
+                        bool afterLocked = after.markedCorrect;
+
+                        if (afterName != before.NameId || afterFate != before.FateId || afterLocked != before.MarkedCorrect)
+                        {
+                            CanonicalSnapshot.FaceEntry fe = new CanonicalSnapshot.FaceEntry();
+                            fe.Id = before.Id;
+                            fe.NameId = afterName;
+                            fe.FateId = afterFate;
+                            fe.MarkedCorrect = afterLocked;
+                            changed.Add(fe);
+
+                            if (!before.MarkedCorrect && afterLocked)
+                            {
+                                newlyLocked.Add(before.Id);
+                            }
+                        }
+                    }
+
+                    if (changed.Count == 0 && newlyLocked.Count == 0)
+                    {
+                        return;
+                    }
+
+                    if (SessionManager.IsHost)
+                    {
+                        SessionManager.FateRevision = SessionManager.FateRevision + 1;
+                        BroadcastFateState(SessionManager.FateRevision, recentlyEditedFaceId, changed, newlyLocked);
+                        if (newlyLocked.Count > 0)
+                        {
+                            EmitToast("Confirmed " + newlyLocked.Count + " fate(s)!");
+                        }
+                    }
+                    else
+                    {
+                        SendFateEditRequest(recentlyEditedFaceId, changed);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Plugin.LogWarning("BookSync UpdateFateGuesses Postfix error: " + ex.Message);
+                }
+            }
+        }
+
+        [HarmonyPatch(typeof(Bookmark), "MarkCrewMember", new Type[] { typeof(string) })]
+        private static class Patch_BookmarkMarkCrewMember
+        {
+            private static void Prefix(out string __state)
+            {
+                __state = null;
+                if (ApplyGuard.IsActive || !IsSyncActive() || SaveData.it == null || SaveData.it.general == null)
+                {
+                    return;
+                }
+                __state = SaveData.it.general.bookBookmarkedCrewId ?? string.Empty;
+            }
+
+            private static void Postfix(string crewId_, string __state)
+            {
+                if (__state == null || ApplyGuard.IsActive || !IsSyncActive())
+                {
+                    return;
+                }
+                string next = crewId_ ?? string.Empty;
+                if (next == __state)
+                {
+                    return;
+                }
+                BroadcastBookmark(next);
+            }
+        }
+
+        [HarmonyPatch(typeof(Bookmark), "Clear")]
+        private static class Patch_BookmarkClear
+        {
+            private static void Prefix(out string __state)
+            {
+                __state = null;
+                if (ApplyGuard.IsActive || !IsSyncActive() || SaveData.it == null || SaveData.it.general == null)
+                {
+                    return;
+                }
+                __state = SaveData.it.general.bookBookmarkedCrewId ?? string.Empty;
+            }
+
+            private static void Postfix(string __state)
+            {
+                if (string.IsNullOrEmpty(__state) || ApplyGuard.IsActive || !IsSyncActive())
+                {
+                    return;
+                }
+                BroadcastBookmark(string.Empty);
+            }
+        }
+
+        [HarmonyPatch(typeof(Book), "RevealNewPages", new Type[] { typeof(string) })]
+        private static class Patch_BookRevealNewPages
+        {
+            private static void Prefix(string momentId, out RevealPagesState __state)
+            {
+                __state = null;
+                if (ApplyGuard.IsActive || !IsSyncActive() || string.IsNullOrEmpty(momentId))
+                {
+                    return;
+                }
+                RevealPagesState st = new RevealPagesState();
+                st.MomentId = momentId;
+                try
+                {
+                    if (Story.it != null && SaveData.it != null)
+                    {
+                        Story.Moment moment = Story.it.GetMoment(momentId);
+                        if (moment != null && moment.disaster != null)
+                        {
+                            st.DisasterId = moment.disaster.id;
+                            SaveData.DisasterDataRo dd = SaveData.it.disasterRo[st.DisasterId];
+                            st.WasChartRevealed = dd != null && dd.revealedChartInBook;
+                        }
+                    }
+                }
+                catch
+                {
+                }
+                __state = st;
+            }
+
+            private static void Postfix(string momentId, RevealPagesState __state)
+            {
+                if (__state == null || ApplyGuard.IsActive || !IsSyncActive())
+                {
+                    return;
+                }
+                BroadcastBookReveal(RevealKindPage, momentId);
+                try
+                {
+                    if (!__state.WasChartRevealed && !string.IsNullOrEmpty(__state.DisasterId) && SaveData.it != null)
+                    {
+                        SaveData.DisasterDataRo dd = SaveData.it.disasterRo[__state.DisasterId];
+                        if (dd != null && dd.revealedChartInBook)
+                        {
+                            BroadcastBookReveal(RevealKindChapter, __state.DisasterId);
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        [HarmonyPatch(typeof(Book), "RevealCompleteChapter", new Type[] { typeof(string) })]
+        private static class Patch_BookRevealCompleteChapter
+        {
+            private static void Postfix(string disasterId)
+            {
+                if (ApplyGuard.IsActive || !IsSyncActive() || string.IsNullOrEmpty(disasterId))
+                {
+                    return;
+                }
+                BroadcastBookReveal(RevealKindChapter, disasterId);
+            }
+        }
+    }
+}

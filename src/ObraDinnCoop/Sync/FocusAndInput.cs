@@ -8,6 +8,7 @@ namespace ObraDinnCoop.Sync
     public static class FocusAndInput
     {
         public static bool UnlockCursor;
+        public static bool SuppressGameInput;
 
         private static readonly object _inputLock = new object();
         private static readonly HashSet<int> _pendingDown = new HashSet<int>();
@@ -258,6 +259,11 @@ namespace ObraDinnCoop.Sync
         {
             private static void Postfix(int actionIndex, ref float __result)
             {
+                if (SuppressGameInput)
+                {
+                    __result = 0f;
+                    return;
+                }
                 lock (_inputLock)
                 {
                     float val;
@@ -274,6 +280,11 @@ namespace ObraDinnCoop.Sync
         {
             private static void Postfix(int actionIndex, ref bool __result)
             {
+                if (SuppressGameInput)
+                {
+                    __result = false;
+                    return;
+                }
                 if (__result)
                 {
                     return;
@@ -293,6 +304,11 @@ namespace ObraDinnCoop.Sync
         {
             private static void Postfix(int actionIndex, ref bool __result)
             {
+                if (SuppressGameInput)
+                {
+                    __result = false;
+                    return;
+                }
                 if (__result)
                 {
                     return;
@@ -312,6 +328,11 @@ namespace ObraDinnCoop.Sync
         {
             private static void Postfix(int actionIndex, ref bool __result)
             {
+                if (SuppressGameInput)
+                {
+                    __result = false;
+                    return;
+                }
                 if (__result)
                 {
                     return;
@@ -331,6 +352,11 @@ namespace ObraDinnCoop.Sync
         {
             private static void Postfix(int actionIndex, ref bool __result)
             {
+                if (SuppressGameInput)
+                {
+                    __result = false;
+                    return;
+                }
                 if (__result)
                 {
                     return;
