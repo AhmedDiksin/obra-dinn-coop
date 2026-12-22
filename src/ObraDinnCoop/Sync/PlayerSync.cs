@@ -213,6 +213,7 @@ namespace ObraDinnCoop.Sync
                 d["heldState"] = (int)RemotePlayerPuppet.CurrentHeldState;
                 d["heldLabel"] = GetHeldStateLabel(RemotePlayerPuppet.CurrentHeldState);
                 d["puppetVisible"] = RemotePlayerPuppet.IsVisible;
+                d["puppetNativeRig"] = RemotePlayerPuppet.IsUsingNativeRig;
 
                 float dist = -1f;
                 if (hasPose && Player.instance != null && string.Equals(RemotePlayerPuppet.CurrentScene, GetActiveSceneName(), StringComparison.Ordinal))
@@ -251,6 +252,17 @@ namespace ObraDinnCoop.Sync
                 }
                 Dictionary<string, object> res = new Dictionary<string, object>();
                 res["pings"] = list;
+                return res;
+            });
+
+            CoopBridgeServer.Register("coop.setHeldOverride", delegate(Dictionary<string, object> p)
+            {
+                bool active = global::ObraDinnCoop.Bridge.SimpleJson.GetBool(p, "active", false);
+                byte heldState = (byte)global::ObraDinnCoop.Bridge.SimpleJson.GetInt(p, "heldState", 0);
+                BroadcastLocalHeldStateOverride(heldState, active);
+                Dictionary<string, object> res = new Dictionary<string, object>();
+                res["active"] = active;
+                res["heldState"] = (int)heldState;
                 return res;
             });
         }

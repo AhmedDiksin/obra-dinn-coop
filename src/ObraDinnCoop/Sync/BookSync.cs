@@ -15,6 +15,7 @@ namespace ObraDinnCoop.Sync
 
         private const byte RevealKindPage = 1;
         private const byte RevealKindChapter = 2;
+        private const byte RevealKindChart = 3;
 
         private static bool _initialized;
 
@@ -195,7 +196,7 @@ namespace ObraDinnCoop.Sync
                     }
                 }
 
-                if (_fiSkipNextBagCloseSound != null)
+                if (Book.active != null && _fiSkipNextBagCloseSound != null)
                 {
                     try { _fiSkipNextBagCloseSound.SetValue(active, true); } catch (Exception ex) { Plugin.LogWarning("ForceCloseBook skipNextBagCloseSound: " + ex.Message); }
                 }
@@ -208,6 +209,34 @@ namespace ObraDinnCoop.Sync
             catch (Exception ex)
             {
                 Plugin.LogWarning("ForceCloseBookForSceneChange failed safely: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Force-closes an open/animating Book and reactivates the play scene so Clock.play.running resumes immediately.
+        /// </summary>
+        public static void ForceCloseBookAndResumePlay()
+        {
+            Book active = null;
+            try
+            {
+                active = Book.active;
+            }
+            catch
+            {
+                active = null;
+            }
+            ForceCloseBookForSceneChange();
+            if (active != null && Game.instance != null)
+            {
+                try
+                {
+                    Game.instance.DebugActivatePlayScene();
+                }
+                catch (Exception ex)
+                {
+                    Plugin.LogWarning("ForceCloseBookAndResumePlay DebugActivatePlayScene: " + ex.Message);
+                }
             }
         }
 
@@ -701,7 +730,9 @@ namespace ObraDinnCoop.Sync
             }
             else if (outFaces.Count > 0)
             {
-                EmitToast("Partner updated fate: " + (recentlyEditedFaceId ?? outFaces[0].Id));
+                EmitToast(outFaces.Count > 1
+                    ? ("Partner updated " + outFaces.Count + " logbook entries.")
+                    : "Partner updated a logbook entry.");
             }
         }
 
@@ -818,7 +849,9 @@ namespace ObraDinnCoop.Sync
             }
             else if (incoming.Count > 0)
             {
-                EmitToast("Partner updated fate: " + (recentlyEditedFaceId ?? incoming[0].Id));
+                EmitToast(incoming.Count > 1
+                    ? ("Partner updated " + incoming.Count + " logbook entries.")
+                    : "Partner updated a logbook entry.");
             }
         }
 
@@ -862,6 +895,14 @@ namespace ObraDinnCoop.Sync
                                 dd.revealedChartInBook = true;
                             }
                         }
+                    }
+                }
+                else if (kind == RevealKindChart)
+                {
+                    SaveData.DisasterData dd = SaveData.it.disaster[id];
+                    if (dd != null)
+                    {
+                        dd.revealedChartInBook = true;
                     }
                 }
                 else if (kind == RevealKindChapter)
@@ -1349,7 +1390,7 @@ namespace ObraDinnCoop.Sync
                         SaveData.DisasterDataRo dd = SaveData.it.disasterRo[__state.DisasterId];
                         if (dd != null && dd.revealedChartInBook)
                         {
-                            BroadcastBookReveal(RevealKindChapter, __state.DisasterId);
+                            BroadcastBookReveal(RevealKindChart, __state.DisasterId);
                         }
                     }
                 }

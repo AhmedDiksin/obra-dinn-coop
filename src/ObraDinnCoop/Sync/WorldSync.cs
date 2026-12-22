@@ -139,6 +139,38 @@ namespace ObraDinnCoop.Sync
                 return d;
             });
 
+            CoopBridgeServer.Register("world.listProps", delegate(Dictionary<string, object> p)
+            {
+                bool includeInactive = global::ObraDinnCoop.Bridge.SimpleJson.GetBool(p, "includeInactive", false);
+                Player pl = Player.instance;
+                List<object> props = new List<object>();
+                if (pl != null && pl.hand != null && pl.hand.allPropsInLevel != null)
+                {
+                    Vector3 foot = pl.footPos;
+                    for (int i = 0; i < pl.hand.allPropsInLevel.Count; i++)
+                    {
+                        Prop prop = pl.hand.allPropsInLevel[i];
+                        if (prop == null || prop.gameObject == null) continue;
+                        if (!includeInactive && !prop.isActiveAndEnabled) continue;
+                        Vector3 pos = prop.grip != null ? prop.grip.position : prop.transform.position;
+                        Dictionary<string, object> item = new Dictionary<string, object>();
+                        item["name"] = prop.name ?? string.Empty;
+                        item["path"] = Util.GetObjectPath(prop.gameObject) ?? string.Empty;
+                        item["canUse"] = prop.canUse;
+                        item["active"] = prop.isActiveAndEnabled;
+                        item["distance"] = Math.Round(Vector3.Distance(foot, pos), 3);
+                        item["x"] = Math.Round(pos.x, 3);
+                        item["y"] = Math.Round(pos.y, 3);
+                        item["z"] = Math.Round(pos.z, 3);
+                        props.Add(item);
+                    }
+                }
+                Dictionary<string, object> res = new Dictionary<string, object>();
+                res["props"] = props;
+                res["count"] = props.Count;
+                return res;
+            });
+
             CoopBridgeServer.Register("world.interactProp", delegate(Dictionary<string, object> p)
             {
                 Player pl = Player.instance;

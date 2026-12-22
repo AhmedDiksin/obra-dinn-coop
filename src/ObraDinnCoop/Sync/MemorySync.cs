@@ -37,6 +37,8 @@ namespace ObraDinnCoop.Sync
         private static PendingTransition _pendingTransition;
         private static string _pendingPullCorpseMomentId = string.Empty;
         private static string _activeGhostRevealMomentId = string.Empty;
+        private static string _pendingGuestOffsetScene = string.Empty;
+        private static float _pendingGuestOffsetDeadline;
 
         // Cached reflection fields for private game internals.
         private static bool _reflectionResolved;
@@ -93,6 +95,21 @@ namespace ObraDinnCoop.Sync
                 }
             }
 
+            // Apply safe lateral spawn offset for Guest after entering a memory scene so players don't overlap.
+            if (!string.IsNullOrEmpty(_pendingGuestOffsetScene))
+            {
+                string active = GetActiveSceneName();
+                if (active == _pendingGuestOffsetScene && Player.instance != null && Player.instance.motor != null && Player.instance.motor.physical != null && Player.instance.motor.publishedToTransformAtLeastOnce)
+                {
+                    _pendingGuestOffsetScene = string.Empty;
+                    ApplySafeGuestMemoryOffset(Player.instance);
+                }
+                else if (now >= _pendingGuestOffsetDeadline)
+                {
+                    _pendingGuestOffsetScene = string.Empty;
+                }
+            }
+
             // Poll at ~10 Hz on unscaled real time for corpse unlock and GhostReveal completion.
             if (now - _lastPollTime >= 0.1f)
             {
@@ -124,6 +141,7 @@ namespace ObraDinnCoop.Sync
             _pendingTransition = null;
             _pendingPullCorpseMomentId = string.Empty;
             _activeGhostRevealMomentId = string.Empty;
+            _pendingGuestOffsetScene = string.Empty;
         }
 
         private static bool IsSyncBlockedByMutant()
@@ -311,8 +329,90 @@ namespace ObraDinnCoop.Sync
                 }
                 else
                 {
+                    if (SessionManager.IsGuest && cmd.Target.StartsWith("d0", StringComparison.Ordinal))
+                    {
+                        _pendingGuestOffsetScene = cmd.Target;
+                        _pendingGuestOffsetDeadline = Time.realtimeSinceStartup + 15f;
+                    }
                     Game.LoadMomentScene(cmd.Target);
                 }
+            }
+        }
+
+        private static void ApplySafeGuestMemoryOffset(Player pl)
+        {
+            if (pl == null || pl.motor == null || pl.motor.physical == null)
+            {
+                return;
+            }
+            try
+            {
+                WalkwayPhysical phys = pl.motor.physical;
+                Walkway ww = phys.walkway;
+                if (ww == null)
+                {
+                    return;
+                }
+                Vector3 foot = pl.footPos;
+                Vector3 right = pl.transform.right;
+                right.y = 0f;
+                if (right.sqrMagnitude < 0.001f) right = Vector3.right;
+                right.Normalize();
+                Vector3 back = -pl.transform.forward;
+                back.y = 0f;
+                if (back.sqrMagnitude < 0.001f) back = Vector3.back;
+                back.Normalize();
+
+                Vector3[] candidates = new Vector3[]
+                {
+                    foot + right * 0.85f,
+                    foot - right * 0.85f,
+                    foot + back * 0.85f,
+                    foot + (right * 0.6f + back * 0.6f)
+                };
+
+                int lPlayer = LayerMask.NameToLayer("Player");
+                int lCrew = LayerMask.NameToLayer("Crew");
+                int ignoreMask = 0;
+                if (lPlayer >= 0) ignoreMask |= (1 << lPlayer);
+                if (lCrew >= 0) ignoreMask |= (1 << lCrew);
+                int mask = ~ignoreMask;
+
+                for (int i = 0; i < candidates.Length; i++)
+                {
+                    Vector3 cand = candidates[i];
+                    Vector2 cand2D = new Vector2(cand.x, cand.z);
+                    Walkway.Sample sample = ww.GetSample(cand2D);
+                    if (!sample.valid || Mathf.Abs(sample.worldY - foot.y) > 0.4f)
+                    {
+                        continue;
+                    }
+                    Vector3 origin = foot + new Vector3(0f, 1.0f, 0f);
+                    Vector3 dest = new Vector3(cand.x, sample.worldY + 1.0f, cand.z);
+                    Vector3 delta = dest - origin;
+                    float dist = delta.magnitude;
+                    if (dist > 0.05f && Physics.Raycast(origin, delta / dist, dist, mask, QueryTriggerInteraction.Ignore))
+                    {
+                        continue;
+                    }
+                    Vector3 finalFoot = new Vector3(cand.x, sample.worldY, cand.z);
+                    pl.footPos = finalFoot;
+                    phys.latestFloorHit = sample.ToWalkwayFloorHit();
+                    pl.transform.position = finalFoot + new Vector3(0f, 0.5f * pl.motor.height, 0f);
+                    Strider strider = pl.GetComponent<Strider>();
+                    if (strider != null) strider.SilenceForOneFrame();
+                    FlightRecorder.Record("memory.guest_spawn_offset", new Dictionary<string, object>
+                    {
+                        { "dx", Math.Round(finalFoot.x - foot.x, 3) },
+                        { "dy", Math.Round(finalFoot.y - foot.y, 3) },
+                        { "dz", Math.Round(finalFoot.z - foot.z, 3) }
+                    });
+                    return;
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogWarning("ApplySafeGuestMemoryOffset warning: " + ex.Message);
             }
         }
 
@@ -1063,6 +1163,8 @@ namespace ObraDinnCoop.Sync
                     throw new InvalidOperationException("No active WatchHost in scene");
                 }
 
+                BookSync.ForceCloseBookAndResumePlay();
+
                 string mode = "enter";
                 if (ml != null && !ml.isFinal && targetBox != null)
                 {
@@ -1342,6 +1444,7 @@ namespace ObraDinnCoop.Sync
                     return false;
                 }
 
+                BookSync.ForceCloseBookAndResumePlay();
                 return true;
             }
         }

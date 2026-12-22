@@ -761,6 +761,22 @@ namespace ObraDinnCoop.Bridge
                 float y = SimpleJson.GetFloat(p, "y", pl.footPos.y);
                 float z = SimpleJson.GetFloat(p, "z", pl.footPos.z);
                 pl.footPos = new Vector3(x, y, z);
+                // WalkwayPhysical.WarpTo only updates rigid/pos until LateUpdate; refresh slaveTransform immediately.
+                if (pl.motor != null && pl.motor.physical != null)
+                {
+                    WalkwayPhysical phys = pl.motor.physical;
+                    float targetY = y;
+                    if (phys.walkway != null)
+                    {
+                        Walkway.Sample sample = phys.walkway.GetSample(phys.pos);
+                        if (sample.valid)
+                        {
+                            phys.latestFloorHit = sample.ToWalkwayFloorHit();
+                            targetY = sample.worldY;
+                        }
+                    }
+                    pl.transform.position = new Vector3(x, targetY + 0.5f * pl.motor.height, z);
+                }
                 Strider strider = pl.GetComponent<Strider>();
                 if (strider != null) strider.SilenceForOneFrame();
                 Vector3 fp = pl.footPos;
