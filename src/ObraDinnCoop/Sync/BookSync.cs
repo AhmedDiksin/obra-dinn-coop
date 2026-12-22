@@ -17,7 +17,8 @@ namespace ObraDinnCoop.Sync
         private const byte RevealKindPage = 1;
         private const byte RevealKindChapter = 2;
         private const byte RevealKindChart = 3;
-        private const float RevealBarrierTimeoutSeconds = 10.0f;
+        private const float RevealBarrierTimeoutSeconds = 15.0f;
+        private const float PartnerFateToastDebounceSeconds = 2.5f;
 
         private static bool _initialized;
 
@@ -31,6 +32,9 @@ namespace ObraDinnCoop.Sync
         private static bool _revealBarrierToastShown;
         private static string _remoteRevealReadyMomentId = string.Empty;
         private static float _remoteRevealReadyAt = -100f;
+        private static string _pendingRevealPageMomentId = string.Empty;
+        private static string _pendingRevealChartDisasterId = string.Empty;
+        private static float _lastPartnerFateToastAt = -100f;
         private static ExitPortal _deferredOpenPortal;
 
         // Cached reflection members for Book / Bookmark / BookSpec force-close and live refresh.
@@ -239,6 +243,7 @@ namespace ObraDinnCoop.Sync
                 {
                     _revealBarrierLocalReady = true;
                     _revealBarrierWaitStartTime = now;
+                    FlushPendingRevealBroadcasts();
                     SendBookRevealReady(_revealBarrierMomentId);
                     FlightRecorder.Record("book.reveal.local_ready", new Dictionary<string, object>
                     {
@@ -294,8 +299,30 @@ namespace ObraDinnCoop.Sync
             }
         }
 
+        private static void FlushPendingRevealBroadcasts()
+        {
+            string pageMomentId = _pendingRevealPageMomentId;
+            string chartDisasterId = _pendingRevealChartDisasterId;
+            _pendingRevealPageMomentId = string.Empty;
+            _pendingRevealChartDisasterId = string.Empty;
+
+            if (!IsSyncActive())
+            {
+                return;
+            }
+            if (!string.IsNullOrEmpty(pageMomentId))
+            {
+                BroadcastBookReveal(RevealKindPage, pageMomentId);
+            }
+            if (!string.IsNullOrEmpty(chartDisasterId))
+            {
+                BroadcastBookReveal(RevealKindChart, chartDisasterId);
+            }
+        }
+
         private static void ResetRevealBarrier(bool openDeferredPortal)
         {
+            FlushPendingRevealBroadcasts();
             ExitPortal portal = _deferredOpenPortal;
             _deferredOpenPortal = null;
             _revealBarrierActive = false;
@@ -361,6 +388,23 @@ namespace ObraDinnCoop.Sync
                 _remoteRevealReadyMomentId = momentId;
                 _remoteRevealReadyAt = Time.realtimeSinceStartup;
             }
+        }
+
+        private static void EmitPartnerFateToast(int count)
+        {
+            if (count <= 0)
+            {
+                return;
+            }
+            float now = Time.realtimeSinceStartup;
+            if ((now - _lastPartnerFateToastAt) < PartnerFateToastDebounceSeconds)
+            {
+                return;
+            }
+            _lastPartnerFateToastAt = now;
+            EmitToast(count > 1
+                ? ("Partner updated " + count + " logbook entries.")
+                : "Partner updated a logbook entry.");
         }
 
         private static void EmitToast(string msg)
@@ -795,7 +839,8 @@ namespace ObraDinnCoop.Sync
             uint revision,
             string recentlyEditedFaceId,
             List<CanonicalSnapshot.FaceEntry> changedFaces,
-            List<string> newlyLockedIds)
+            List<string> newlyLockedIds,
+            bool authorIsHost)
         {
             if (!IsSyncActive())
             {
@@ -822,6 +867,7 @@ namespace ObraDinnCoop.Sync
                         bw.Write(newlyLockedIds[i] ?? string.Empty);
                     }
                 }
+                bw.Write(authorIsHost);
             });
 
             SessionManager.SendReliable(MsgType.FateStateBroadcast, payload);
@@ -1003,7 +1049,7 @@ namespace ObraDinnCoop.Sync
 
             List<CanonicalSnapshot.FaceEntry> outFaces = new List<CanonicalSnapshot.FaceEntry>(modifiedMap.Values);
             SessionManager.FateRevision = SessionManager.FateRevision + 1;
-            BroadcastFateState(SessionManager.FateRevision, recentlyEditedFaceId, outFaces, newlyLockedIds);
+            BroadcastFateState(SessionManager.FateRevision, recentlyEditedFaceId, outFaces, newlyLockedIds, false);
 
             if (newlyLockedIds.Count > 0)
             {
@@ -1017,9 +1063,7 @@ namespace ObraDinnCoop.Sync
             }
             else if (outFaces.Count > 0)
             {
-                EmitToast(outFaces.Count > 1
-                    ? ("Partner updated " + outFaces.Count + " logbook entries.")
-                    : "Partner updated a logbook entry.");
+                EmitPartnerFateToast(outFaces.Count);
             }
         }
 
@@ -1043,6 +1087,11 @@ namespace ObraDinnCoop.Sync
             for (int i = 0; i < lockCount; i++)
             {
                 lockIds.Add(br.ReadString());
+            }
+            bool authorIsHost = true;
+            if (br.BaseStream.Position < br.BaseStream.Length)
+            {
+                authorIsHost = br.ReadBoolean();
             }
 
             if (revision < SessionManager.FateRevision)
@@ -1135,11 +1184,9 @@ namespace ObraDinnCoop.Sync
             {
                 EmitToast("Confirmed " + newlyLockedLocal.Count + " fate(s)!");
             }
-            else if (incoming.Count > 0)
+            else if (authorIsHost && incoming.Count > 0)
             {
-                EmitToast(incoming.Count > 1
-                    ? ("Partner updated " + incoming.Count + " logbook entries.")
-                    : "Partner updated a logbook entry.");
+                EmitPartnerFateToast(incoming.Count);
             }
         }
 
@@ -1203,7 +1250,10 @@ namespace ObraDinnCoop.Sync
                     }
                 }
 
-                RefreshOpenBook(false);
+                if (!(_revealBarrierActive && !_revealBarrierLocalReady))
+                {
+                    RefreshOpenBook(false);
+                }
             }
 
             FlightRecorder.Record("book.reveal.applied", new Dictionary<string, object>
@@ -1455,7 +1505,7 @@ namespace ObraDinnCoop.Sync
                         if (SessionManager.IsHost)
                         {
                             SessionManager.FateRevision = SessionManager.FateRevision + 1;
-                            BroadcastFateState(SessionManager.FateRevision, faceId, outList, newlyLocked);
+                            BroadcastFateState(SessionManager.FateRevision, faceId, outList, newlyLocked, true);
                         }
                         else
                         {
@@ -1578,7 +1628,7 @@ namespace ObraDinnCoop.Sync
                     if (SessionManager.IsHost)
                     {
                         SessionManager.FateRevision = SessionManager.FateRevision + 1;
-                        BroadcastFateState(SessionManager.FateRevision, recentlyEditedFaceId, changed, newlyLocked);
+                        BroadcastFateState(SessionManager.FateRevision, recentlyEditedFaceId, changed, newlyLocked, true);
                         if (newlyLocked.Count > 0)
                         {
                             EmitToast("Confirmed " + newlyLocked.Count + " fate(s)!");
@@ -1716,7 +1766,10 @@ namespace ObraDinnCoop.Sync
                 {
                     return;
                 }
-                BroadcastBookReveal(RevealKindPage, momentId);
+                // Defer broadcasting RevealKindPage / RevealKindChart until local_ready so a
+                // partner entering the same memory ~1-2s later does not receive
+                // revealedChartInBook=true early and skip the chapter-chart reveal animation.
+                string chartDisasterId = string.Empty;
                 try
                 {
                     if (!__state.WasChartRevealed && !string.IsNullOrEmpty(__state.DisasterId) && SaveData.it != null)
@@ -1724,12 +1777,25 @@ namespace ObraDinnCoop.Sync
                         SaveData.DisasterDataRo dd = SaveData.it.disasterRo[__state.DisasterId];
                         if (dd != null && dd.revealedChartInBook)
                         {
-                            BroadcastBookReveal(RevealKindChart, __state.DisasterId);
+                            chartDisasterId = __state.DisasterId;
                         }
                     }
                 }
                 catch
                 {
+                }
+                if (_revealBarrierActive)
+                {
+                    _pendingRevealPageMomentId = momentId ?? string.Empty;
+                    _pendingRevealChartDisasterId = chartDisasterId;
+                }
+                else
+                {
+                    BroadcastBookReveal(RevealKindPage, momentId);
+                    if (!string.IsNullOrEmpty(chartDisasterId))
+                    {
+                        BroadcastBookReveal(RevealKindChart, chartDisasterId);
+                    }
                 }
             }
 

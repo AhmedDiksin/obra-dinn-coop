@@ -39,6 +39,7 @@ namespace ObraDinnCoop.Sync
             public string Target;
             public bool Fast;
             public bool InitiatorIsHost;
+            public bool Silent;
             public CanonicalSnapshot PreSnapshot;
             public bool ApplySnapshot;
         }
@@ -392,13 +393,16 @@ namespace ObraDinnCoop.Sync
             string friendly = FormatSceneToast(cmd.Target);
             bool localInitiated = !cmd.InitiatorIsHost
                 || (TargetsMatch(_lastLocalInitiatedTarget, cmd.Target) && (now - _lastLocalInitiatedAt) < 4.0f);
-            if (localInitiated)
+            if (!cmd.Silent)
             {
-                EmitTransitionToast("enter:" + friendly, "Entering " + friendly + "...");
-            }
-            else
-            {
-                EmitTransitionToast("req:" + friendly, "Partner requested: " + friendly);
+                if (localInitiated)
+                {
+                    EmitTransitionToast("enter:" + friendly, "Entering " + friendly + "...");
+                }
+                else
+                {
+                    EmitTransitionToast("req:" + friendly, "Partner requested: " + friendly);
+                }
             }
             _lastLocalInitiatedTarget = string.Empty;
             _lastSentRequestTarget = string.Empty;
@@ -1349,6 +1353,7 @@ namespace ObraDinnCoop.Sync
             cmd.Target = target;
             cmd.Fast = true;
             cmd.InitiatorIsHost = true;
+            cmd.Silent = true;
             cmd.PreSnapshot = null;
             cmd.ApplySnapshot = false;
             _pendingTransition = cmd;
