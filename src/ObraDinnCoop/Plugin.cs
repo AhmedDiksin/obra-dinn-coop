@@ -1,0 +1,249 @@
+using System;
+using System.Reflection;
+using BepInEx;
+using BepInEx.Logging;
+using HarmonyLib;
+using ObraDinnCoop.Bridge;
+using ObraDinnCoop.Net;
+using ObraDinnCoop.Sync;
+using UnityEngine;
+
+namespace ObraDinnCoop
+{
+    [BepInPlugin(CoopConfig.PluginGuid, CoopConfig.PluginName, CoopConfig.PluginVersion)]
+    public class Plugin : BaseUnityPlugin
+    {
+        public static Plugin Instance { get; private set; }
+        public static ManualLogSource Log { get; private set; }
+        public static Harmony HarmonyInstance { get; private set; }
+        public static CoopRunner Runner { get; private set; }
+
+        public static event Action OnLateInitialize;
+        public static event Action OnUpdateTick;
+        public static event Action OnShutdown;
+
+        private bool _shutDown;
+
+        private void Awake()
+        {
+            Instance = this;
+            Log = Logger;
+
+            Application.runInBackground = true;
+            CoopConfig.LoadFromCommandLine();
+
+            LogInfo(string.Format(
+                "Initializing {0} v{1} (nick={2}, bridgePort={3}, saveDir={4}, res={5}x{6}, mutants={7})",
+                CoopConfig.PluginName,
+                CoopConfig.PluginVersion,
+                CoopConfig.Nick,
+                CoopConfig.BridgePort,
+                CoopConfig.HasSaveIsolation ? CoopConfig.SaveDir : "<none>",
+                CoopConfig.ResWidth,
+                CoopConfig.ResHeight,
+                CoopConfig.GetMutants().Length > 0 ? string.Join(",", CoopConfig.GetMutants()) : "<none>"));
+
+            HarmonyInstance = new Harmony(CoopConfig.PluginGuid);
+            PatchModule(typeof(SaveIsolation), "SaveIsolation");
+            PatchModule(typeof(FocusAndInput), "FocusAndInput");
+
+            SaveIsolation.Initialize();
+            FocusAndInput.Initialize();
+            FlightRecorder.Initialize(CoopConfig.AutoHostPort > 0 ? "host" : (CoopConfig.AutoJoinPort > 0 ? "client" : "solo"));
+            SessionManager.Initialize();
+
+            if (CoopConfig.BridgePort > 0)
+            {
+                CoopBridgeServer.Start(CoopConfig.BridgePort);
+            }
+
+            GameObject runnerGo = new GameObject("ObraDinnCoopRunner");
+            UnityEngine.Object.DontDestroyOnLoad(runnerGo);
+            Runner = runnerGo.AddComponent<CoopRunner>();
+
+            if (OnLateInitialize != null)
+            {
+                try
+                {
+                    OnLateInitialize();
+                }
+                catch (Exception ex)
+                {
+                    LogError("OnLateInitialize failed: " + ex);
+                }
+            }
+
+            LogInfo("Initialization complete.");
+        }
+
+        public static void PatchModule(Type moduleType, string label)
+        {
+            if (HarmonyInstance == null || moduleType == null)
+            {
+                return;
+            }
+            try
+            {
+                Type[] nested = moduleType.GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic);
+                int patched = 0;
+                for (int i = 0; i < nested.Length; i++)
+                {
+                    Type t = nested[i];
+                    object[] attrs = t.GetCustomAttributes(typeof(HarmonyPatch), false);
+                    if (attrs != null && attrs.Length > 0)
+                    {
+                        try
+                        {
+                            HarmonyInstance.CreateClassProcessor(t).Patch();
+                            patched++;
+                        }
+                        catch (Exception ex)
+                        {
+                            LogError("Harmony patch failed for " + label + "." + t.Name + ": " + ex);
+                        }
+                    }
+                }
+                LogInfo("Harmony module '" + label + "' applied " + patched + " patch class(es).");
+            }
+            catch (Exception ex)
+            {
+                LogError("Harmony module '" + label + "' failed: " + ex);
+            }
+        }
+
+        internal static void PumpFrame()
+        {
+            try
+            {
+                SessionManager.Tick();
+            }
+            catch (Exception ex)
+            {
+                LogError("SessionManager.Tick failed: " + ex);
+            }
+
+            try
+            {
+                CoopBridgeServer.PumpMainThread(4);
+            }
+            catch (Exception ex)
+            {
+                LogError("CoopBridgeServer.PumpMainThread failed: " + ex);
+            }
+
+            try
+            {
+                FocusAndInput.Tick();
+            }
+            catch (Exception ex)
+            {
+                LogError("FocusAndInput.Tick failed: " + ex);
+            }
+
+            if (OnUpdateTick != null)
+            {
+                try
+                {
+                    OnUpdateTick();
+                }
+                catch (Exception ex)
+                {
+                    LogError("OnUpdateTick failed: " + ex);
+                }
+            }
+        }
+
+        internal static void ShutdownAll()
+        {
+            if (Instance != null)
+            {
+                if (Instance._shutDown) return;
+                Instance._shutDown = true;
+            }
+
+            if (OnShutdown != null)
+            {
+                try
+                {
+                    OnShutdown();
+                }
+                catch (Exception ex)
+                {
+                    LogError("OnShutdown failed: " + ex);
+                }
+            }
+
+            try
+            {
+                CoopBridgeServer.Stop();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                SessionManager.Disconnect();
+            }
+            catch
+            {
+            }
+        }
+
+        public static void LogInfo(string msg)
+        {
+            if (Log != null) Log.LogInfo(msg);
+        }
+
+        public static void LogWarning(string msg)
+        {
+            if (Log != null) Log.LogWarning(msg);
+        }
+
+        public static void LogError(string msg)
+        {
+            if (Log != null) Log.LogError(msg);
+        }
+
+        private void OnDestroy()
+        {
+            ShutdownAll();
+        }
+
+        private void OnApplicationQuit()
+        {
+            ShutdownAll();
+        }
+    }
+
+    public sealed class CoopRunner : MonoBehaviour
+    {
+        private float _lastRealtime;
+
+        private void Awake()
+        {
+            _lastRealtime = Time.realtimeSinceStartup;
+        }
+
+        private void Update()
+        {
+            // Driven strictly on unscaled real time (Time.realtimeSinceStartup), never Time.deltaTime.
+            float now = Time.realtimeSinceStartup;
+            if (now >= _lastRealtime)
+            {
+                _lastRealtime = now;
+            }
+            Plugin.PumpFrame();
+        }
+
+        private void OnDestroy()
+        {
+            Plugin.ShutdownAll();
+        }
+
+        private void OnApplicationQuit()
+        {
+            Plugin.ShutdownAll();
+        }
+    }
+}
