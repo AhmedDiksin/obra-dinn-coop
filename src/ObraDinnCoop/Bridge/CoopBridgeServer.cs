@@ -46,6 +46,9 @@ namespace ObraDinnCoop.Bridge
         private static long _lastFrameTicks;
         private static volatile string _cachedScene = string.Empty;
         private static volatile string _cachedMode = string.Empty;
+        private static Texture2D _captureTex;
+        private static int _captureTexW;
+        private static int _captureTexH;
 
         public static bool IsRunning
         {
@@ -138,6 +141,14 @@ namespace ObraDinnCoop.Bridge
                 {
                 }
             }
+
+            if (_captureTex != null)
+            {
+                try { UnityEngine.Object.Destroy(_captureTex); } catch { }
+                _captureTex = null;
+                _captureTexW = 0;
+                _captureTexH = 0;
+            }
         }
 
         public static void PumpMainThread(int maxPerFrame)
@@ -227,15 +238,28 @@ namespace ObraDinnCoop.Bridge
 
         private static IEnumerator CaptureScreenshotCoroutine(PendingRequest req)
         {
+            string formatParam = SimpleJson.GetString(req.Params, "format", string.Empty);
             string outPath = SimpleJson.GetString(req.Params, "path", string.Empty);
+            bool useJpg = string.Equals(formatParam, "jpg", StringComparison.OrdinalIgnoreCase) ||
+                          string.Equals(formatParam, "jpeg", StringComparison.OrdinalIgnoreCase);
+
             if (string.IsNullOrEmpty(outPath))
             {
-                outPath = Path.Combine(Path.GetTempPath(), "obradinn_shot.png");
+                outPath = Path.Combine(Path.GetTempPath(), useJpg ? "obradinn_shot.jpg" : "obradinn_shot.png");
             }
             else
             {
                 try { outPath = Path.GetFullPath(outPath); } catch { }
+                if (!useJpg && (outPath.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) ||
+                                outPath.EndsWith(".jpeg", StringComparison.OrdinalIgnoreCase)))
+                {
+                    useJpg = true;
+                }
             }
+
+            int quality = SimpleJson.GetInt(req.Params, "quality", 85);
+            if (quality < 1) quality = 1;
+            if (quality > 100) quality = 100;
 
             try
             {
@@ -253,6 +277,7 @@ namespace ObraDinnCoop.Bridge
                 yield break;
             }
 
+            Stopwatch sw = Stopwatch.StartNew();
             yield return new WaitForEndOfFrame();
 
             bool captured = false;
@@ -266,21 +291,24 @@ namespace ObraDinnCoop.Bridge
                 height = Screen.height;
                 if (width > 0 && height > 0)
                 {
-                    Texture2D tex = new Texture2D(width, height, TextureFormat.RGB24, false);
-                    try
+                    if (_captureTex == null || _captureTexW != width || _captureTexH != height)
                     {
-                        tex.ReadPixels(new Rect(0f, 0f, width, height), 0, 0);
-                        tex.Apply();
-                        byte[] png = tex.EncodeToPNG();
-                        if (png != null && png.Length > 100)
+                        if (_captureTex != null)
                         {
-                            File.WriteAllBytes(outPath, png);
-                            captured = true;
+                            UnityEngine.Object.Destroy(_captureTex);
                         }
+                        _captureTex = new Texture2D(width, height, TextureFormat.RGB24, false);
+                        _captureTex.hideFlags = HideFlags.HideAndDontSave;
+                        _captureTexW = width;
+                        _captureTexH = height;
                     }
-                    finally
+                    _captureTex.ReadPixels(new Rect(0f, 0f, width, height), 0, 0, false);
+                    _captureTex.Apply(false, false);
+                    byte[] encoded = useJpg ? _captureTex.EncodeToJPG(quality) : _captureTex.EncodeToPNG();
+                    if (encoded != null && encoded.Length > 100)
                     {
-                        UnityEngine.Object.Destroy(tex);
+                        File.WriteAllBytes(outPath, encoded);
+                        captured = true;
                     }
                 }
             }
@@ -333,6 +361,7 @@ namespace ObraDinnCoop.Bridge
                 }
             }
 
+            sw.Stop();
             if (captured && File.Exists(outPath))
             {
                 FileInfo fi = new FileInfo(outPath);
@@ -341,6 +370,8 @@ namespace ObraDinnCoop.Bridge
                 res["bytes"] = fi.Length;
                 res["width"] = width;
                 res["height"] = height;
+                res["format"] = useJpg ? "jpg" : "png";
+                res["elapsedMs"] = Math.Round(sw.Elapsed.TotalMilliseconds, 2);
                 req.Result = res;
                 req.Ok = true;
             }
@@ -829,6 +860,64 @@ namespace ObraDinnCoop.Bridge
                 FocusAndInput.QueuePulse(actionId);
                 Dictionary<string, object> d = new Dictionary<string, object>();
                 d["queued"] = actionId;
+                return d;
+            });
+
+            Register("input.human", delegate(Dictionary<string, object> p)
+            {
+                if (CoopConfig.BridgePort <= 0)
+                {
+                    throw new InvalidOperationException("input.human requires CoopConfig.BridgePort > 0");
+                }
+
+                List<string> keys = null;
+                object keysObj;
+                if (p.TryGetValue("keys", out keysObj) && keysObj != null)
+                {
+                    List<object> rawList = keysObj as List<object>;
+                    if (rawList != null)
+                    {
+                        keys = new List<string>(rawList.Count);
+                        for (int i = 0; i < rawList.Count; i++)
+                        {
+                            if (rawList[i] != null)
+                            {
+                                keys.Add(rawList[i].ToString());
+                            }
+                        }
+                    }
+                }
+
+                bool hasLook = p.ContainsKey("mouseDx") || p.ContainsKey("mouseDy");
+                float mouseDx = SimpleJson.GetFloat(p, "mouseDx", 0f);
+                float mouseDy = SimpleJson.GetFloat(p, "mouseDy", 0f);
+
+                bool hasMove = p.ContainsKey("moveX") && p.ContainsKey("moveY");
+                float moveX = SimpleJson.GetFloat(p, "moveX", 0f);
+                float moveY = SimpleJson.GetFloat(p, "moveY", 0f);
+
+                bool hasClick = p.ContainsKey("clickX") && p.ContainsKey("clickY");
+                float clickX = SimpleJson.GetFloat(p, "clickX", 0f);
+                float clickY = SimpleJson.GetFloat(p, "clickY", 0f);
+                string button = SimpleJson.GetString(p, "button", "left");
+
+                string typeText = SimpleJson.GetString(p, "typeText", null);
+                int durationMs = SimpleJson.GetInt(p, "durationMs", 200);
+
+                return FocusAndInput.QueueHumanInput(
+                    keys,
+                    hasLook, mouseDx, mouseDy,
+                    hasMove, moveX, moveY,
+                    hasClick, clickX, clickY, button,
+                    typeText,
+                    durationMs);
+            });
+
+            Register("input.clear", delegate(Dictionary<string, object> p)
+            {
+                FocusAndInput.ClearSyntheticInputs();
+                Dictionary<string, object> d = new Dictionary<string, object>();
+                d["cleared"] = true;
                 return d;
             });
 

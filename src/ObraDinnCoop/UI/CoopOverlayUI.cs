@@ -24,10 +24,41 @@ namespace ObraDinnCoop.UI
             public float CreatedRealTime;
         }
 
+        private sealed class SyntheticClick
+        {
+            public float GuiX;
+            public float GuiY;
+            public int Button;
+        }
+
         private static bool _initialized;
         private static bool _panelOpen;
         private static bool _chatOpen;
         private static bool _focusChatNextGui;
+        private static bool _ignoreNextOpeningChar;
+        private static string _syntheticFocusedField = string.Empty;
+        private static string _pendingFocusControl = string.Empty;
+
+        // Live IMGUI rects updated every OnGUI pass for exact pixel hit-testing.
+        private static Rect _rectPanel;
+        private static Rect _rectNickField;
+        private static Rect _rectHostPortField;
+        private static Rect _rectHostBtn;
+        private static Rect _rectJoinIpField;
+        private static Rect _rectJoinPortField;
+        private static Rect _rectJoinBtn;
+        private static Rect _rectDisconnectBtn;
+        private static Rect _rectResyncBtn;
+        private static Rect _rectPanelChatField;
+        private static Rect _rectPanelSendBtn;
+        private static Rect _rectQuickChatBar;
+        private static Rect _rectQuickChatField;
+        private static Rect _rectQuickChatSendBtn;
+
+        private static readonly object _synthLock = new object();
+        private static readonly Queue<SyntheticClick> _pendingClicks = new Queue<SyntheticClick>();
+        private static readonly Queue<string> _pendingTypeText = new Queue<string>();
+        private static readonly Queue<KeyCode> _pendingSynthKeys = new Queue<KeyCode>();
 
         private static string _hostPortText = "27777";
         private static string _joinIpText = "127.0.0.1";
@@ -70,6 +101,56 @@ namespace ObraDinnCoop.UI
             get { return _panelOpen || _chatOpen; }
         }
 
+        public static void QueueSyntheticClick(float guiX, float guiY, int button)
+        {
+            if (CoopConfig.BridgePort <= 0)
+            {
+                return;
+            }
+            lock (_synthLock)
+            {
+                SyntheticClick c = new SyntheticClick();
+                c.GuiX = guiX;
+                c.GuiY = guiY;
+                c.Button = button;
+                _pendingClicks.Enqueue(c);
+            }
+        }
+
+        public static void QueueSyntheticTypeText(string text)
+        {
+            if (CoopConfig.BridgePort <= 0 || string.IsNullOrEmpty(text))
+            {
+                return;
+            }
+            lock (_synthLock)
+            {
+                _pendingTypeText.Enqueue(text);
+            }
+        }
+
+        public static void QueueSyntheticKey(KeyCode key)
+        {
+            if (CoopConfig.BridgePort <= 0)
+            {
+                return;
+            }
+            lock (_synthLock)
+            {
+                _pendingSynthKeys.Enqueue(key);
+            }
+        }
+
+        public static void ClearSyntheticActions()
+        {
+            lock (_synthLock)
+            {
+                _pendingClicks.Clear();
+                _pendingTypeText.Clear();
+                _pendingSynthKeys.Clear();
+            }
+        }
+
         public static void Initialize()
         {
             if (_initialized)
@@ -106,6 +187,9 @@ namespace ObraDinnCoop.UI
 
             _panelOpen = false;
             _chatOpen = false;
+            _syntheticFocusedField = string.Empty;
+            _pendingFocusControl = string.Empty;
+            ClearSyntheticActions();
             FocusAndInput.UnlockCursor = false;
             FocusAndInput.SuppressGameInput = false;
 
@@ -136,26 +220,33 @@ namespace ObraDinnCoop.UI
                 return;
             }
 
-            // Toggle main Co-op panel on F8.
-            if (Input.GetKeyDown(KeyCode.F8))
+            // Toggle main Co-op panel on F8 (physical or synthetic bridge keypress).
+            if (Input.GetKeyDown(KeyCode.F8) || FocusAndInput.ConsumeSyntheticKeyDown(KeyCode.F8))
             {
                 _panelOpen = !_panelOpen;
                 if (_panelOpen)
                 {
                     _nickText = string.IsNullOrEmpty(CoopConfig.Nick) ? "Inspector" : CoopConfig.Nick;
+                    _syntheticFocusedField = "panelChat";
+                    _pendingFocusControl = "ObraDinnCoop_PanelChat";
                 }
                 else
                 {
                     _chatOpen = false;
+                    _syntheticFocusedField = string.Empty;
+                    FocusAndInput.BlockGameInputForOneFrame();
                 }
                 FocusAndInput.UnlockCursor = _panelOpen || _chatOpen;
             }
 
             // Quick-open chat input with T when connected and not already typing.
-            if (Input.GetKeyDown(KeyCode.T) && SessionManager.IsConnected && !IsCapturingInput)
+            if ((Input.GetKeyDown(KeyCode.T) || FocusAndInput.ConsumeSyntheticKeyDown(KeyCode.T)) &&
+                SessionManager.IsConnected && !IsCapturingInput)
             {
                 _chatOpen = true;
                 _focusChatNextGui = true;
+                _ignoreNextOpeningChar = true;
+                _syntheticFocusedField = "quickChat";
                 FocusAndInput.UnlockCursor = true;
             }
 
@@ -210,6 +301,18 @@ namespace ObraDinnCoop.UI
             if (_panelOpen)
             {
                 DrawCoopPanel();
+            }
+
+            // Process queued synthetic overlay actions once per frame on Repaint using live IMGUI rects.
+            if (CoopConfig.BridgePort > 0 && Event.current != null && Event.current.type == EventType.Repaint)
+            {
+                ProcessSyntheticOverlayActions();
+            }
+
+            // Draw visible 1-bit crosshair at synthetic cursor position (bridge/test mode only).
+            if (CoopConfig.BridgePort > 0 && FocusAndInput.HasSyntheticCursor && (IsCapturingInput || RInput.mode == RInput.Mode.Ui))
+            {
+                DrawSyntheticCursor(FocusAndInput.SyntheticGuiPosition);
             }
         }
 
@@ -347,6 +450,7 @@ namespace ObraDinnCoop.UI
             float w = Mathf.Min(420f, Screen.width - 28f);
             float h = 34f;
             Rect r = new Rect(14f, Screen.height - h - 14f, w, h);
+            _rectQuickChatBar = r;
             DrawBorderedBox(r, _texBg, _texCream, 1f);
 
             Event ev = Event.current;
@@ -361,41 +465,81 @@ namespace ObraDinnCoop.UI
                 else if (ev.keyCode == KeyCode.Escape)
                 {
                     _chatOpen = false;
+                    _syntheticFocusedField = string.Empty;
                     FocusAndInput.UnlockCursor = _panelOpen;
+                    FocusAndInput.BlockGameInputForOneFrame();
                     ev.Use();
                     return;
                 }
+                else if (ev.keyCode == KeyCode.Tab)
+                {
+                    ev.Use();
+                }
+                else if (_ignoreNextOpeningChar && (ev.character == 't' || ev.character == 'T' || ev.keyCode == KeyCode.T))
+                {
+                    _ignoreNextOpeningChar = false;
+                    ev.Use();
+                }
+            }
+            if (_ignoreNextOpeningChar && ev != null && ev.type == EventType.Repaint)
+            {
+                _ignoreNextOpeningChar = false;
             }
 
             GUI.Label(new Rect(r.x + 8f, r.y + 6f, 44f, 22f), "CHAT:", _styleLabelBold);
+            _rectQuickChatField = new Rect(r.x + 54f, r.y + 6f, w - 122f, 22f);
             GUI.SetNextControlName("ObraDinnCoop_QuickChat");
-            _chatDraft = GUI.TextField(new Rect(r.x + 54f, r.y + 6f, w - 122f, 22f), _chatDraft, 200, _styleField);
+            _chatDraft = GUI.TextField(_rectQuickChatField, _chatDraft, 200, _styleField);
 
             if (_focusChatNextGui)
             {
                 _focusChatNextGui = false;
                 GUI.FocusControl("ObraDinnCoop_QuickChat");
+                _syntheticFocusedField = "quickChat";
             }
 
-            if (GUI.Button(new Rect(r.x + w - 62f, r.y + 6f, 54f, 22f), "SEND", _styleButton) || submit)
+            _rectQuickChatSendBtn = new Rect(r.x + w - 62f, r.y + 6f, 54f, 22f);
+            if (GUI.Button(_rectQuickChatSendBtn, "SEND", _styleButton) || submit)
             {
-                string trimmed = _chatDraft != null ? _chatDraft.Trim() : string.Empty;
-                if (!string.IsNullOrEmpty(trimmed))
-                {
-                    SessionManager.SendChat(trimmed);
-                }
-                _chatDraft = string.Empty;
-                _chatOpen = false;
-                FocusAndInput.UnlockCursor = _panelOpen;
+                DoSendChat(true);
             }
         }
 
         private static void DrawCoopPanel()
         {
-            float w = 360f;
-            float h = 452f;
-            Rect r = new Rect(16f, 16f, w, h);
+            float panelX = Screen.height <= 480 ? 12f : 16f;
+            float panelY = Screen.height <= 480 ? 10f : 16f;
+            float w = Mathf.Min(360f, Screen.width - panelX * 2f);
+            float h = Mathf.Min(452f, Screen.height - panelY * 2f);
+            Rect r = new Rect(panelX, panelY, w, h);
+            _rectPanel = r;
             DrawBorderedBox(r, _texBg, _texCream, 1f);
+
+            Event ev = Event.current;
+            if (ev != null && ev.type == EventType.KeyDown)
+            {
+                if (ev.keyCode == KeyCode.Escape)
+                {
+                    _panelOpen = false;
+                    _chatOpen = false;
+                    _syntheticFocusedField = string.Empty;
+                    FocusAndInput.UnlockCursor = false;
+                    FocusAndInput.BlockGameInputForOneFrame();
+                    ev.Use();
+                    return;
+                }
+                if (ev.keyCode == KeyCode.Tab)
+                {
+                    ev.Use();
+                }
+            }
+
+            if (!string.IsNullOrEmpty(_pendingFocusControl))
+            {
+                string target = _pendingFocusControl;
+                _pendingFocusControl = string.Empty;
+                GUI.FocusControl(target);
+            }
 
             float x = r.x + 12f;
             float innerW = w - 24f;
@@ -410,8 +554,10 @@ namespace ObraDinnCoop.UI
             y += 8f;
 
             // Nickname row
-            GUI.Label(new Rect(x, y + 2f, 68f, 20f), "NICK:", _styleLabel);
-            string newNick = GUI.TextField(new Rect(x + 70f, y, innerW - 70f, 22f), _nickText, 24, _styleField);
+            GUI.Label(new Rect(x, y + 2f, 76f, 20f), "NICK:", _styleLabel);
+            _rectNickField = new Rect(x + 78f, y, innerW - 78f, 22f);
+            GUI.SetNextControlName("ObraDinnCoop_Nick");
+            string newNick = GUI.TextField(_rectNickField, _nickText, 24, _styleField);
             if (newNick != _nickText)
             {
                 _nickText = newNick;
@@ -420,52 +566,43 @@ namespace ObraDinnCoop.UI
             y += 28f;
 
             // Host row
-            GUI.Label(new Rect(x, y + 2f, 68f, 20f), "HOST PORT:", _styleLabel);
-            _hostPortText = GUI.TextField(new Rect(x + 70f, y, 90f, 22f), _hostPortText, 5, _styleField);
-            if (GUI.Button(new Rect(x + 168f, y, innerW - 168f, 22f), "HOST", _styleButton))
+            GUI.Label(new Rect(x, y + 2f, 76f, 20f), "HOST PORT:", _styleLabel);
+            _rectHostPortField = new Rect(x + 78f, y, 82f, 22f);
+            GUI.SetNextControlName("ObraDinnCoop_HostPort");
+            _hostPortText = GUI.TextField(_rectHostPortField, _hostPortText, 5, _styleField);
+            _rectHostBtn = new Rect(x + 168f, y, innerW - 168f, 22f);
+            if (GUI.Button(_rectHostBtn, "HOST", _styleButton))
             {
-                CoopConfig.SetNick(_nickText);
-                int port = ParsePort(_hostPortText, 27777);
-                _hostPortText = port.ToString();
-                SessionManager.Host(port);
-                AddToast("Hosting on UDP port " + port);
+                DoHost();
             }
             y += 28f;
 
             // Join row
-            GUI.Label(new Rect(x, y + 2f, 68f, 20f), "JOIN IP:", _styleLabel);
-            _joinIpText = GUI.TextField(new Rect(x + 70f, y, 118f, 22f), _joinIpText, 64, _styleField);
-            _joinPortText = GUI.TextField(new Rect(x + 192f, y, 56f, 22f), _joinPortText, 5, _styleField);
-            if (GUI.Button(new Rect(x + 252f, y, innerW - 252f, 22f), "JOIN", _styleButton))
+            GUI.Label(new Rect(x, y + 2f, 76f, 20f), "JOIN IP:", _styleLabel);
+            _rectJoinIpField = new Rect(x + 78f, y, 110f, 22f);
+            GUI.SetNextControlName("ObraDinnCoop_JoinIp");
+            _joinIpText = GUI.TextField(_rectJoinIpField, _joinIpText, 64, _styleField);
+            _rectJoinPortField = new Rect(x + 192f, y, 56f, 22f);
+            GUI.SetNextControlName("ObraDinnCoop_JoinPort");
+            _joinPortText = GUI.TextField(_rectJoinPortField, _joinPortText, 5, _styleField);
+            _rectJoinBtn = new Rect(x + 252f, y, innerW - 252f, 22f);
+            if (GUI.Button(_rectJoinBtn, "JOIN", _styleButton))
             {
-                CoopConfig.SetNick(_nickText);
-                int port = ParsePort(_joinPortText, 27777);
-                _joinPortText = port.ToString();
-                string ip = string.IsNullOrEmpty(_joinIpText) ? "127.0.0.1" : _joinIpText.Trim();
-                SessionManager.Join(ip, port);
-                AddToast("Joining " + ip + ":" + port + "...");
+                DoJoin();
             }
             y += 28f;
 
             // Disconnect / Resync buttons
             float halfW = (innerW - 8f) * 0.5f;
-            if (GUI.Button(new Rect(x, y, halfW, 22f), "DISCONNECT", _styleButton))
+            _rectDisconnectBtn = new Rect(x, y, halfW, 22f);
+            if (GUI.Button(_rectDisconnectBtn, "DISCONNECT", _styleButton))
             {
-                SessionManager.Disconnect();
-                AddToast("Disconnected from co-op session.");
+                DoDisconnect();
             }
-            if (GUI.Button(new Rect(x + halfW + 8f, y, halfW, 22f), "RESYNC", _styleButton))
+            _rectResyncBtn = new Rect(x + halfW + 8f, y, halfW, 22f);
+            if (GUI.Button(_rectResyncBtn, "RESYNC", _styleButton))
             {
-                if (SessionManager.IsHost)
-                {
-                    SessionManager.SendFullSnapshot();
-                    AddToast("Sent full state snapshot to partner.");
-                }
-                else
-                {
-                    SessionManager.RequestResync();
-                    AddToast("Requested full state resync.");
-                }
+                DoResync();
             }
             y += 30f;
 
@@ -539,7 +676,6 @@ namespace ObraDinnCoop.UI
 
             y += chatH + 6f;
 
-            Event ev = Event.current;
             bool sendPanelChat = false;
             if (ev != null && ev.type == EventType.KeyDown &&
                 (ev.keyCode == KeyCode.Return || ev.keyCode == KeyCode.KeypadEnter) &&
@@ -549,21 +685,358 @@ namespace ObraDinnCoop.UI
                 ev.Use();
             }
 
+            _rectPanelChatField = new Rect(x, y, innerW - 64f, 22f);
             GUI.SetNextControlName("ObraDinnCoop_PanelChat");
-            _chatDraft = GUI.TextField(new Rect(x, y, innerW - 64f, 22f), _chatDraft, 200, _styleField);
-            if (GUI.Button(new Rect(x + innerW - 58f, y, 58f, 22f), "SEND", _styleButton) || sendPanelChat)
+            _chatDraft = GUI.TextField(_rectPanelChatField, _chatDraft, 200, _styleField);
+            _rectPanelSendBtn = new Rect(x + innerW - 58f, y, 58f, 22f);
+            if (GUI.Button(_rectPanelSendBtn, "SEND", _styleButton) || sendPanelChat)
             {
-                string trimmed = _chatDraft != null ? _chatDraft.Trim() : string.Empty;
-                if (!string.IsNullOrEmpty(trimmed))
-                {
-                    SessionManager.SendChat(trimmed);
-                    _chatScroll.y = 99999f;
-                }
-                _chatDraft = string.Empty;
+                DoSendChat(false);
             }
-            y += 28f;
+            y += 26f;
 
-            GUI.Label(new Rect(x, y, innerW, 18f), "F8 Menu | G Ping Clue | T Chat", _styleLabelMuted);
+            GUI.Label(new Rect(x, y, innerW, 18f), "F8 Menu | G Ping Clue | T Chat | Esc Close", _styleLabelMuted);
+        }
+
+        private static void DoHost()
+        {
+            CoopConfig.SetNick(_nickText);
+            int port = ParsePort(_hostPortText, 27777);
+            _hostPortText = port.ToString();
+            SessionManager.Host(port);
+            AddToast("Hosting on UDP port " + port);
+        }
+
+        private static void DoJoin()
+        {
+            CoopConfig.SetNick(_nickText);
+            int port = ParsePort(_joinPortText, 27777);
+            _joinPortText = port.ToString();
+            string ip = string.IsNullOrEmpty(_joinIpText) ? "127.0.0.1" : _joinIpText.Trim();
+            SessionManager.Join(ip, port);
+            AddToast("Joining " + ip + ":" + port + "...");
+        }
+
+        private static void DoDisconnect()
+        {
+            SessionManager.Disconnect();
+            AddToast("Disconnected from co-op session.");
+        }
+
+        private static void DoResync()
+        {
+            if (SessionManager.IsHost)
+            {
+                SessionManager.SendFullSnapshot();
+                AddToast("Sent full state snapshot to partner.");
+            }
+            else
+            {
+                SessionManager.RequestResync();
+                AddToast("Requested full state resync.");
+            }
+        }
+
+        private static void DoSendChat(bool closeQuickChat)
+        {
+            string trimmed = _chatDraft != null ? _chatDraft.Trim() : string.Empty;
+            if (!string.IsNullOrEmpty(trimmed))
+            {
+                SessionManager.SendChat(trimmed);
+                _chatScroll.y = 99999f;
+            }
+            _chatDraft = string.Empty;
+            if (closeQuickChat)
+            {
+                _chatOpen = false;
+                _syntheticFocusedField = string.Empty;
+                FocusAndInput.UnlockCursor = _panelOpen;
+                FocusAndInput.BlockGameInputForOneFrame();
+            }
+        }
+
+        private static void ProcessSyntheticOverlayActions()
+        {
+            List<SyntheticClick> clicks = null;
+            List<string> texts = null;
+            List<KeyCode> keys = null;
+
+            lock (_synthLock)
+            {
+                if (_pendingClicks.Count > 0)
+                {
+                    clicks = new List<SyntheticClick>(_pendingClicks);
+                    _pendingClicks.Clear();
+                }
+                if (_pendingTypeText.Count > 0)
+                {
+                    texts = new List<string>(_pendingTypeText);
+                    _pendingTypeText.Clear();
+                }
+                if (_pendingSynthKeys.Count > 0)
+                {
+                    keys = new List<KeyCode>(_pendingSynthKeys);
+                    _pendingSynthKeys.Clear();
+                }
+            }
+
+            if (clicks != null)
+            {
+                for (int i = 0; i < clicks.Count; i++)
+                {
+                    HandleSyntheticClick(clicks[i]);
+                }
+            }
+            if (texts != null)
+            {
+                for (int i = 0; i < texts.Count; i++)
+                {
+                    ApplySyntheticTypeText(texts[i]);
+                }
+            }
+            if (keys != null)
+            {
+                for (int i = 0; i < keys.Count; i++)
+                {
+                    ApplySyntheticOverlayKey(keys[i]);
+                }
+            }
+        }
+
+        private static void HandleSyntheticClick(SyntheticClick c)
+        {
+            Vector2 pt = new Vector2(c.GuiX, c.GuiY);
+            if (c.Button != 0)
+            {
+                _syntheticFocusedField = string.Empty;
+                return;
+            }
+
+            if (_panelOpen)
+            {
+                if (_rectHostBtn.Contains(pt))
+                {
+                    DoHost();
+                    return;
+                }
+                if (_rectJoinBtn.Contains(pt))
+                {
+                    DoJoin();
+                    return;
+                }
+                if (_rectDisconnectBtn.Contains(pt))
+                {
+                    DoDisconnect();
+                    return;
+                }
+                if (_rectResyncBtn.Contains(pt))
+                {
+                    DoResync();
+                    return;
+                }
+                if (_rectPanelSendBtn.Contains(pt))
+                {
+                    DoSendChat(false);
+                    return;
+                }
+                if (_rectNickField.Contains(pt))
+                {
+                    _syntheticFocusedField = "nick";
+                    _pendingFocusControl = "ObraDinnCoop_Nick";
+                    return;
+                }
+                if (_rectHostPortField.Contains(pt))
+                {
+                    _syntheticFocusedField = "hostPort";
+                    _pendingFocusControl = "ObraDinnCoop_HostPort";
+                    return;
+                }
+                if (_rectJoinIpField.Contains(pt))
+                {
+                    _syntheticFocusedField = "joinIp";
+                    _pendingFocusControl = "ObraDinnCoop_JoinIp";
+                    return;
+                }
+                if (_rectJoinPortField.Contains(pt))
+                {
+                    _syntheticFocusedField = "joinPort";
+                    _pendingFocusControl = "ObraDinnCoop_JoinPort";
+                    return;
+                }
+                if (_rectPanelChatField.Contains(pt))
+                {
+                    _syntheticFocusedField = "panelChat";
+                    _pendingFocusControl = "ObraDinnCoop_PanelChat";
+                    return;
+                }
+                if (!_rectPanel.Contains(pt))
+                {
+                    _syntheticFocusedField = string.Empty;
+                }
+                return;
+            }
+
+            if (_chatOpen)
+            {
+                if (_rectQuickChatSendBtn.Contains(pt))
+                {
+                    DoSendChat(true);
+                    return;
+                }
+                if (_rectQuickChatField.Contains(pt))
+                {
+                    _syntheticFocusedField = "quickChat";
+                    _pendingFocusControl = "ObraDinnCoop_QuickChat";
+                    return;
+                }
+                if (!_rectQuickChatBar.Contains(pt))
+                {
+                    _syntheticFocusedField = string.Empty;
+                }
+            }
+        }
+
+        private static void ApplySyntheticTypeText(string text)
+        {
+            if (string.IsNullOrEmpty(text) || !IsCapturingInput)
+            {
+                return;
+            }
+            if (string.IsNullOrEmpty(_syntheticFocusedField))
+            {
+                _syntheticFocusedField = _chatOpen && !_panelOpen ? "quickChat" : "panelChat";
+            }
+
+            for (int i = 0; i < text.Length; i++)
+            {
+                char ch = text[i];
+                if (ch == '\b')
+                {
+                    ApplySyntheticBackspace();
+                }
+                else if (ch == '\r' || ch == '\n')
+                {
+                    ApplySyntheticOverlayKey(KeyCode.Return);
+                }
+                else if (ch >= 32 && ch < 127)
+                {
+                    AppendCharToFocusedField(ch);
+                }
+            }
+        }
+
+        private static void AppendCharToFocusedField(char ch)
+        {
+            if (_syntheticFocusedField == "nick")
+            {
+                if (_nickText == null) _nickText = string.Empty;
+                if (_nickText.Length < 24)
+                {
+                    _nickText = _nickText + ch;
+                    CoopConfig.SetNick(_nickText);
+                }
+            }
+            else if (_syntheticFocusedField == "hostPort")
+            {
+                if (_hostPortText == null) _hostPortText = string.Empty;
+                if (_hostPortText.Length < 5) _hostPortText = _hostPortText + ch;
+            }
+            else if (_syntheticFocusedField == "joinIp")
+            {
+                if (_joinIpText == null) _joinIpText = string.Empty;
+                if (_joinIpText.Length < 64) _joinIpText = _joinIpText + ch;
+            }
+            else if (_syntheticFocusedField == "joinPort")
+            {
+                if (_joinPortText == null) _joinPortText = string.Empty;
+                if (_joinPortText.Length < 5) _joinPortText = _joinPortText + ch;
+            }
+            else if (_syntheticFocusedField == "panelChat" || _syntheticFocusedField == "quickChat")
+            {
+                if (_chatDraft == null) _chatDraft = string.Empty;
+                if (_chatDraft.Length < 200) _chatDraft = _chatDraft + ch;
+            }
+        }
+
+        private static void ApplySyntheticBackspace()
+        {
+            if (_syntheticFocusedField == "nick" && !string.IsNullOrEmpty(_nickText))
+            {
+                _nickText = _nickText.Substring(0, _nickText.Length - 1);
+                CoopConfig.SetNick(_nickText);
+            }
+            else if (_syntheticFocusedField == "hostPort" && !string.IsNullOrEmpty(_hostPortText))
+            {
+                _hostPortText = _hostPortText.Substring(0, _hostPortText.Length - 1);
+            }
+            else if (_syntheticFocusedField == "joinIp" && !string.IsNullOrEmpty(_joinIpText))
+            {
+                _joinIpText = _joinIpText.Substring(0, _joinIpText.Length - 1);
+            }
+            else if (_syntheticFocusedField == "joinPort" && !string.IsNullOrEmpty(_joinPortText))
+            {
+                _joinPortText = _joinPortText.Substring(0, _joinPortText.Length - 1);
+            }
+            else if ((_syntheticFocusedField == "panelChat" || _syntheticFocusedField == "quickChat") && !string.IsNullOrEmpty(_chatDraft))
+            {
+                _chatDraft = _chatDraft.Substring(0, _chatDraft.Length - 1);
+            }
+        }
+
+        private static void ApplySyntheticOverlayKey(KeyCode key)
+        {
+            if (key == KeyCode.Escape)
+            {
+                _chatOpen = false;
+                _panelOpen = false;
+                _syntheticFocusedField = string.Empty;
+                FocusAndInput.UnlockCursor = false;
+                FocusAndInput.BlockGameInputForOneFrame();
+                return;
+            }
+            if (key == KeyCode.Backspace)
+            {
+                ApplySyntheticBackspace();
+                return;
+            }
+            if (key == KeyCode.Return || key == KeyCode.KeypadEnter)
+            {
+                if (_chatOpen && !_panelOpen)
+                {
+                    DoSendChat(true);
+                }
+                else if (_panelOpen)
+                {
+                    if (_syntheticFocusedField == "panelChat")
+                    {
+                        DoSendChat(false);
+                    }
+                    else if (_syntheticFocusedField == "hostPort")
+                    {
+                        DoHost();
+                    }
+                    else if (_syntheticFocusedField == "joinIp" || _syntheticFocusedField == "joinPort")
+                    {
+                        DoJoin();
+                    }
+                }
+            }
+        }
+
+        private static void DrawSyntheticCursor(Vector2 pos)
+        {
+            if (_texBg == null || _texCream == null)
+            {
+                return;
+            }
+            float x = Mathf.Round(pos.x);
+            float y = Mathf.Round(pos.y);
+            // Dark 3px-wide outline so the 1-bit crosshair stands out on both light and dark pixels.
+            GUI.DrawTexture(new Rect(x - 6f, y - 1f, 13f, 3f), _texBg);
+            GUI.DrawTexture(new Rect(x - 1f, y - 6f, 3f, 13f), _texBg);
+            // Crisp cream inner crosshair.
+            GUI.DrawTexture(new Rect(x - 5f, y, 11f, 1f), _texCream);
+            GUI.DrawTexture(new Rect(x, y - 5f, 1f, 11f), _texCream);
         }
 
         private static void HandlePeerConnected(string peerNick, byte peerId)

@@ -137,8 +137,9 @@ namespace ObraDinnCoop.Sync
                 SendLocalPose();
             }
 
-            // Local G key clue ping (skip when UI is capturing input).
-            if (Input.GetKeyDown(KeyCode.G) && !CoopOverlayUI.IsCapturingInput && IsGameplayActive())
+            // Local G key clue ping (physical or synthetic bridge keypress; skip when UI is capturing input).
+            if ((Input.GetKeyDown(KeyCode.G) || FocusAndInput.ConsumeSyntheticKeyDown(KeyCode.G))
+                && !CoopOverlayUI.IsCapturingInput && IsGameplayActive())
             {
                 TriggerLocalCluePing(false, Vector3.zero, null, null);
             }
