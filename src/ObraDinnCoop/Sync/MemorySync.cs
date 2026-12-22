@@ -39,6 +39,8 @@ namespace ObraDinnCoop.Sync
         private static string _activeGhostRevealMomentId = string.Empty;
         private static string _pendingGuestOffsetScene = string.Empty;
         private static float _pendingGuestOffsetDeadline;
+        private static bool _pendingGuestShipJoinSync;
+        private static float _pendingGuestShipJoinDeadline;
 
         // Cached reflection fields for private game internals.
         private static bool _reflectionResolved;
@@ -110,6 +112,36 @@ namespace ObraDinnCoop.Sync
                 }
             }
 
+            // One-shot Guest Ship spawn sync when joining a Host who is already aboard on deck.
+            if (_pendingGuestShipJoinSync)
+            {
+                if (SessionManager.IsHost || !SessionManager.IsConnected || now >= _pendingGuestShipJoinDeadline)
+                {
+                    _pendingGuestShipJoinSync = false;
+                }
+                else
+                {
+                    string activeShip = GetActiveSceneName();
+                    if (string.Equals(activeShip, "Ship", StringComparison.Ordinal)
+                        && Player.instance != null
+                        && Player.instance.motor != null
+                        && Player.instance.motor.physical != null
+                        && Player.instance.motor.publishedToTransformAtLeastOnce
+                        && RemotePlayerPuppet.HasPose
+                        && string.Equals(RemotePlayerPuppet.CurrentScene, "Ship", StringComparison.Ordinal)
+                        && (now - RemotePlayerPuppet.LastPoseRealTime) <= 2.0f)
+                    {
+                        Vector3 hostPos = RemotePlayerPuppet.CurrentPosition;
+                        Vector3 localPos = Player.instance.footPos;
+                        if (hostPos.y > -1.0f && localPos.y < -1.0f)
+                        {
+                            ApplyGuestShipJoinDeckSpawn(Player.instance, hostPos, RemotePlayerPuppet.CurrentYaw);
+                        }
+                        _pendingGuestShipJoinSync = false;
+                    }
+                }
+            }
+
             // Poll at ~10 Hz on unscaled real time for corpse unlock and GhostReveal completion.
             if (now - _lastPollTime >= 0.1f)
             {
@@ -129,6 +161,9 @@ namespace ObraDinnCoop.Sync
             _pendingTransition = null;
             _pendingPullCorpseMomentId = string.Empty;
             _activeGhostRevealMomentId = string.Empty;
+            _pendingGuestOffsetScene = string.Empty;
+            _pendingGuestShipJoinSync = false;
+            _pendingGuestShipJoinDeadline = 0f;
 
             SessionManager.OnMessageReceived -= HandleMessage;
             SessionManager.OnSnapshotApplied -= HandleSnapshotApplied;
@@ -142,6 +177,8 @@ namespace ObraDinnCoop.Sync
             _pendingPullCorpseMomentId = string.Empty;
             _activeGhostRevealMomentId = string.Empty;
             _pendingGuestOffsetScene = string.Empty;
+            _pendingGuestShipJoinSync = false;
+            _pendingGuestShipJoinDeadline = 0f;
         }
 
         private static bool IsSyncBlockedByMutant()
@@ -316,10 +353,20 @@ namespace ObraDinnCoop.Sync
             {
                 if (cmd.Target == ExploringToken)
                 {
+                    if (!SessionManager.IsHost)
+                    {
+                        _pendingGuestShipJoinSync = true;
+                        _pendingGuestShipJoinDeadline = Time.realtimeSinceStartup + 10f;
+                    }
                     Game.LoadExploringScene();
                 }
                 else if (cmd.Target == "Ship")
                 {
+                    if (!SessionManager.IsHost)
+                    {
+                        _pendingGuestShipJoinSync = true;
+                        _pendingGuestShipJoinDeadline = Time.realtimeSinceStartup + 10f;
+                    }
                     Game.LoadStartingShip();
                 }
                 else if (cmd.Target == "Office")
@@ -413,6 +460,135 @@ namespace ObraDinnCoop.Sync
             catch (Exception ex)
             {
                 Plugin.LogWarning("ApplySafeGuestMemoryOffset warning: " + ex.Message);
+            }
+        }
+
+        private static void ApplyGuestShipJoinDeckSpawn(Player pl, Vector3 hostPos, float hostYaw)
+        {
+            if (pl == null || pl.motor == null || pl.motor.physical == null)
+            {
+                return;
+            }
+            try
+            {
+                Vector3 beforeFoot = pl.footPos;
+                Quaternion yawRot = Quaternion.Euler(0f, hostYaw, 0f);
+                Vector3 right = yawRot * Vector3.right;
+                right.y = 0f;
+                if (right.sqrMagnitude < 0.001f) right = Vector3.right;
+                right.Normalize();
+                Vector3 forward = yawRot * Vector3.forward;
+                forward.y = 0f;
+                if (forward.sqrMagnitude < 0.001f) forward = Vector3.forward;
+                forward.Normalize();
+
+                Vector3[] offsets = new Vector3[]
+                {
+                    right * 0.85f,
+                    -right * 0.85f,
+                    -forward * 0.85f,
+                    forward * 0.85f
+                };
+                string[] labels = new string[] { "right", "left", "back", "forward" };
+
+                int lPlayer = LayerMask.NameToLayer("Player");
+                int lCrew = LayerMask.NameToLayer("Crew");
+                int ignoreMask = 0;
+                if (lPlayer >= 0) ignoreMask |= (1 << lPlayer);
+                if (lCrew >= 0) ignoreMask |= (1 << lCrew);
+                int mask = ~ignoreMask;
+
+                Vector3 chosenPos = hostPos;
+                bool foundOffset = false;
+                string chosenLabel = "host_fallback";
+                Vector3 hostChest = hostPos + new Vector3(0f, 1.0f, 0f);
+
+                for (int i = 0; i < offsets.Length; i++)
+                {
+                    Vector3 cand = hostPos + offsets[i];
+                    Vector3 candChest = cand + new Vector3(0f, 1.0f, 0f);
+                    Vector3 delta = candChest - hostChest;
+                    float dist = delta.magnitude;
+                    if (dist > 0.05f && Physics.Raycast(hostChest, delta / dist, dist, mask, QueryTriggerInteraction.Ignore))
+                    {
+                        continue;
+                    }
+                    RaycastHit floorHit;
+                    if (!Physics.Raycast(cand + new Vector3(0f, 0.6f, 0f), Vector3.down, out floorHit, 1.2f, mask, QueryTriggerInteraction.Ignore))
+                    {
+                        continue;
+                    }
+                    if (Mathf.Abs(floorHit.point.y - hostPos.y) > 0.45f)
+                    {
+                        continue;
+                    }
+                    chosenPos = new Vector3(cand.x, floorHit.point.y, cand.z);
+                    chosenLabel = labels[i];
+                    foundOffset = true;
+                    break;
+                }
+
+                // Use native DropToFloor (slightly above target height so downward raycast hits the deck cleanly).
+                pl.DropToFloor(chosenPos + new Vector3(0f, 0.25f, 0f));
+
+                WalkwayPhysical phys = pl.motor.physical;
+                Vector2 pos2D = phys.pos;
+                float targetY = chosenPos.y;
+                bool landedNearTarget = (pos2D - new Vector2(chosenPos.x, chosenPos.z)).sqrMagnitude <= 0.25f;
+                bool validDeckFloor = false;
+                if (landedNearTarget && phys.walkway != null)
+                {
+                    Walkway.Sample sample = phys.walkway.GetSample(pos2D);
+                    if (sample.valid && sample.worldY > -1.0f)
+                    {
+                        phys.latestFloorHit = sample.ToWalkwayFloorHit();
+                        targetY = sample.worldY;
+                        validDeckFloor = true;
+                    }
+                }
+
+                if (!landedNearTarget || (!validDeckFloor && targetY <= -1.0f))
+                {
+                    pl.footPos = hostPos + new Vector3(0f, 0.2f, 0f);
+                    pos2D = phys.pos;
+                    targetY = hostPos.y;
+                    if (phys.walkway != null)
+                    {
+                        Walkway.Sample sample = phys.walkway.GetSample(pos2D);
+                        if (sample.valid)
+                        {
+                            phys.latestFloorHit = sample.ToWalkwayFloorHit();
+                            targetY = sample.worldY;
+                        }
+                    }
+                    chosenLabel = "host_direct_fallback";
+                    foundOffset = false;
+                }
+
+                Vector3 afterFoot = new Vector3(pos2D.x, targetY, pos2D.y);
+                pl.transform.position = new Vector3(afterFoot.x, afterFoot.y + 0.5f * pl.motor.height, afterFoot.z);
+                pl.look = Quaternion.Euler(0f, hostYaw, 0f);
+
+                Strider strider = pl.GetComponent<Strider>();
+                if (strider != null) strider.SilenceForOneFrame();
+
+                FlightRecorder.Record("ship.guest_join_deck_spawn", new Dictionary<string, object>
+                {
+                    { "offset", chosenLabel },
+                    { "foundSafeOffset", foundOffset },
+                    { "fromY", Math.Round(beforeFoot.y, 3) },
+                    { "toX", Math.Round(afterFoot.x, 3) },
+                    { "toY", Math.Round(afterFoot.y, 3) },
+                    { "toZ", Math.Round(afterFoot.z, 3) },
+                    { "hostX", Math.Round(hostPos.x, 3) },
+                    { "hostY", Math.Round(hostPos.y, 3) },
+                    { "hostZ", Math.Round(hostPos.z, 3) },
+                    { "distToHost", Math.Round(Vector3.Distance(afterFoot, hostPos), 3) }
+                });
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogWarning("ApplyGuestShipJoinDeckSpawn warning: " + ex.Message);
             }
         }
 
@@ -545,7 +721,7 @@ namespace ObraDinnCoop.Sync
                         string unlockedId = _pendingPullCorpseMomentId;
                         _pendingPullCorpseMomentId = string.Empty;
                         BroadcastMomentVisitUpdate(unlockedId);
-                        EmitToast("Unlocked memory: " + unlockedId);
+                        EmitToast("Unlocked a new memory!");
                     }
                 }
                 catch
@@ -566,7 +742,7 @@ namespace ObraDinnCoop.Sync
                         {
                             BroadcastGhostRevealSync(doneId, GhostPhaseComplete);
                         }
-                        EmitToast("Ghost trail revealed: " + doneId);
+                        EmitToast("Pocket watch trail complete.");
                     }
                 }
                 catch
@@ -1053,6 +1229,12 @@ namespace ObraDinnCoop.Sync
                 return;
             }
 
+            if (target == "Ship")
+            {
+                _pendingGuestShipJoinSync = true;
+                _pendingGuestShipJoinDeadline = Time.realtimeSinceStartup + 10f;
+            }
+
             string cur = GetActiveSceneName();
             if (cur == target)
             {
@@ -1222,10 +1404,50 @@ namespace ObraDinnCoop.Sync
                 }
 
                 bool exitOpen = false;
+                Dictionary<string, object> exitPortalPos = null;
                 if (ml != null && ml.exitPortal != null)
                 {
                     Transform openTr = ml.exitPortal.transform.FindDescendant("open", true);
                     exitOpen = openTr != null && openTr.gameObject.activeSelf;
+                    Vector3 ep = ml.exitPortal.transform.position;
+                    exitPortalPos = new Dictionary<string, object>
+                    {
+                        { "x", Math.Round(ep.x, 3) },
+                        { "y", Math.Round(ep.y, 3) },
+                        { "z", Math.Round(ep.z, 3) }
+                    };
+                }
+
+                Dictionary<string, object> firstFacePos = null;
+                try
+                {
+                    Face[] faces = UnityEngine.Object.FindObjectsOfType<Face>();
+                    if (faces != null)
+                    {
+                        Player pl = Player.instance;
+                        Vector3 plPos = pl != null ? pl.eyePos : Vector3.zero;
+                        float bestD = float.MaxValue;
+                        for (int i = 0; i < faces.Length; i++)
+                        {
+                            Face f = faces[i];
+                            if (f == null || !f.gameObject.activeInHierarchy) continue;
+                            float d2 = (f.worldOrigin - plPos).sqrMagnitude;
+                            if (d2 < bestD)
+                            {
+                                bestD = d2;
+                                Vector3 fo = f.worldOrigin;
+                                firstFacePos = new Dictionary<string, object>
+                                {
+                                    { "x", Math.Round(fo.x, 3) },
+                                    { "y", Math.Round(fo.y, 3) },
+                                    { "z", Math.Round(fo.z, 3) }
+                                };
+                            }
+                        }
+                    }
+                }
+                catch
+                {
                 }
 
                 Dictionary<string, object> d = new Dictionary<string, object>();
@@ -1234,6 +1456,8 @@ namespace ObraDinnCoop.Sync
                 d["isFinal"] = ml != null && ml.isFinal;
                 d["stateName"] = GetMomentStateName(ml);
                 d["exitPortalOpen"] = exitOpen;
+                d["exitPortalPos"] = exitPortalPos;
+                d["firstFacePos"] = firstFacePos;
                 d["hasGhostReveal"] = gr != null && gr.enabled;
                 d["pullableCorpseId"] = (ml != null && ml.pullableCorpseBox != null)
                     ? (ml.pullableCorpseBox.visitMomentId ?? string.Empty)
@@ -1525,7 +1749,7 @@ namespace ObraDinnCoop.Sync
                     {
                         BroadcastGhostRevealSync(momentId, GhostPhaseStart);
                     }
-                    EmitToast("Ghost trail active: " + momentId);
+                    EmitToast("Pocket watch trail active.");
                 }
                 catch (Exception ex)
                 {

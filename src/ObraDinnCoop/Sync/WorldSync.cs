@@ -31,6 +31,26 @@ namespace ObraDinnCoop.Sync
         private static bool _phantomInitResolved;
         private static FieldInfo _lanternOnField;
         private static bool _lanternOnResolved;
+        private static FieldInfo _propmasterPropField;
+        private static bool _propmasterPropResolved;
+        private static FieldInfo _pickupTakenField;
+        private static bool _pickupTakenResolved;
+        private static FieldInfo _pickupAnimatorField;
+        private static bool _pickupAnimatorResolved;
+        private sealed class SyncedPropState
+        {
+            public string ObjectPath;
+            public string BoolParam;
+            public bool BoolValue;
+            public bool Used;
+        }
+
+        private static readonly Dictionary<string, SyncedPropState> _syncedProps = new Dictionary<string, SyncedPropState>(StringComparer.Ordinal);
+        private static readonly Dictionary<string, bool> _syncedAnimatorBools = new Dictionary<string, bool>(StringComparer.Ordinal);
+        private static float _nextPropReapplyTime;
+        private static bool _pendingWatchPickupSync;
+        private static bool _wasConnected;
+        private static string _remoteWatchBoxPath;
 
         public static void Initialize()
         {
@@ -58,6 +78,11 @@ namespace ObraDinnCoop.Sync
 
             SessionManager.OnMessageReceived -= HandleMessage;
             SessionManager.OnSnapshotApplied -= HandleSnapshotApplied;
+            _syncedProps.Clear();
+            _syncedAnimatorBools.Clear();
+            _pendingWatchPickupSync = false;
+            _remoteWatchBoxPath = null;
+            _wasConnected = false;
         }
 
         public static void Tick()
@@ -67,11 +92,29 @@ namespace ObraDinnCoop.Sync
                 return;
             }
 
+            bool connected = SessionManager.IsConnected;
+            if (!connected && _wasConnected)
+            {
+                _syncedProps.Clear();
+                _syncedAnimatorBools.Clear();
+                _pendingWatchPickupSync = false;
+                _remoteWatchBoxPath = null;
+            }
+            else if (!connected)
+            {
+                _remoteWatchBoxPath = null;
+            }
+            _wasConnected = connected;
+
             string scene = GetActiveSceneName();
             if (!string.Equals(scene, _lastActiveScene, StringComparison.Ordinal))
             {
                 _lastActiveScene = scene;
-                if (SessionManager.IsConnected && !CoopConfig.HasMutant("drop_world_sync"))
+                _syncedProps.Clear();
+                _syncedAnimatorBools.Clear();
+                _pendingWatchPickupSync = false;
+                _remoteWatchBoxPath = null;
+                if (connected && !CoopConfig.HasMutant("drop_world_sync"))
                 {
                     _pendingSceneRefresh = true;
                 }
@@ -88,6 +131,10 @@ namespace ObraDinnCoop.Sync
                         {
                             CanonicalSnapshot.PropEntry pe = _pendingSnapshotProps[i];
                             if (pe == null || string.IsNullOrEmpty(pe.ObjectPath)) continue;
+                            if (pe.BoolValue || pe.Used)
+                            {
+                                RecordSyncedPropState(pe.ObjectPath, pe.BoolParam, pe.BoolValue, pe.Used);
+                            }
                             ApplyPropStateInCurrentScene(pe.ObjectPath, pe.BoolParam, pe.BoolValue, pe.Used);
                         }
                         _pendingSnapshotProps = null;
@@ -96,6 +143,120 @@ namespace ObraDinnCoop.Sync
                     RefreshSceneWorldObjects();
                 }
             }
+
+            if (connected && !IsDropped && Player.instance != null &&
+                string.Equals(scene, "Ship", StringComparison.Ordinal) &&
+                Time.unscaledTime >= _nextPropReapplyTime)
+            {
+                _nextPropReapplyTime = Time.unscaledTime + 0.2f;
+                if (_syncedProps.Count > 0 && Player.instance.hand != null && Player.instance.hand.allPropsInLevel != null)
+                {
+                    List<Prop> allProps = Player.instance.hand.allPropsInLevel;
+                    foreach (SyncedPropState st in _syncedProps.Values)
+                    {
+                        if (st == null || string.IsNullOrEmpty(st.ObjectPath)) continue;
+                        Prop prop = null;
+                        for (int i = 0; i < allProps.Count; i++)
+                        {
+                            Prop cand = allProps[i];
+                            if (cand == null || cand.gameObject == null) continue;
+                            if (string.Equals(CanonicalState.GetPropKey(cand), st.ObjectPath, StringComparison.Ordinal))
+                            {
+                                prop = cand;
+                                break;
+                            }
+                        }
+                        if (prop == null || !prop.gameObject.activeInHierarchy) continue;
+
+                        Animator anim = prop.animator != null ? prop.animator : prop.GetComponentInChildren<Animator>(true);
+                        bool desiredBool = st.BoolValue;
+                        if (!string.IsNullOrEmpty(st.BoolParam))
+                        {
+                            bool sharedBool;
+                            if (_syncedAnimatorBools.TryGetValue(StripPropKeySuffix(st.ObjectPath) + "|" + st.BoolParam, out sharedBool))
+                            {
+                                desiredBool = sharedBool;
+                            }
+                        }
+                        bool animMismatch = false;
+                        if (anim != null && anim.isActiveAndEnabled &&
+                            !string.IsNullOrEmpty(st.BoolParam) &&
+                            HasAnimatorBoolParameter(anim, st.BoolParam))
+                        {
+                            try { animMismatch = anim.GetBool(st.BoolParam) != desiredBool; } catch { }
+                        }
+                        bool usedMismatch = GetPropUsed(prop) != st.Used;
+                        if (animMismatch || usedMismatch)
+                        {
+                            using (ApplyGuard.Enter())
+                            {
+                                ApplyPropStateInCurrentScene(st.ObjectPath, st.BoolParam, desiredBool, st.Used);
+                            }
+                        }
+                    }
+                }
+                if (_pendingWatchPickupSync && SaveData.it != null && SaveData.it.HaveInventory("watch"))
+                {
+                    using (ApplyGuard.Enter())
+                    {
+                        if (SyncTakenPropPickupsInScene())
+                        {
+                            _pendingWatchPickupSync = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        private static void RecordSyncedPropState(string objectPath, string boolParam, bool boolValue, bool used)
+        {
+            if (IsDropped || string.IsNullOrEmpty(objectPath))
+            {
+                return;
+            }
+            SyncedPropState st;
+            if (!_syncedProps.TryGetValue(objectPath, out st))
+            {
+                st = new SyncedPropState();
+                st.ObjectPath = objectPath;
+                _syncedProps[objectPath] = st;
+            }
+            if (!string.IsNullOrEmpty(boolParam) || st.BoolParam == null)
+            {
+                st.BoolParam = boolParam ?? string.Empty;
+            }
+            st.BoolValue = boolValue;
+            st.Used = used;
+            if (!string.IsNullOrEmpty(boolParam))
+            {
+                _syncedAnimatorBools[StripPropKeySuffix(objectPath) + "|" + boolParam] = boolValue;
+            }
+        }
+
+        public static bool TryGetSyncedPropState(string objectPath, out bool boolValue, out bool used)
+        {
+            boolValue = false;
+            used = false;
+            if (IsDropped || string.IsNullOrEmpty(objectPath))
+            {
+                return false;
+            }
+            SyncedPropState st;
+            if (!_syncedProps.TryGetValue(objectPath, out st))
+            {
+                return false;
+            }
+            boolValue = st.BoolValue;
+            if (!string.IsNullOrEmpty(st.BoolParam))
+            {
+                bool sharedBool;
+                if (_syncedAnimatorBools.TryGetValue(StripPropKeySuffix(objectPath) + "|" + st.BoolParam, out sharedBool))
+                {
+                    boolValue = sharedBool;
+                }
+            }
+            used = st.Used;
+            return true;
         }
 
         private static bool IsDropped
@@ -419,8 +580,20 @@ namespace ObraDinnCoop.Sync
 
             using (ApplyGuard.Enter())
             {
+                _syncedProps.Clear();
+                _syncedAnimatorBools.Clear();
                 if (snap.Props != null && snap.Props.Count > 0)
                 {
+                    for (int i = 0; i < snap.Props.Count; i++)
+                    {
+                        CanonicalSnapshot.PropEntry pe = snap.Props[i];
+                        if (pe == null || string.IsNullOrEmpty(pe.ObjectPath)) continue;
+                        if (pe.BoolValue || pe.Used)
+                        {
+                            RecordSyncedPropState(pe.ObjectPath, pe.BoolParam, pe.BoolValue, pe.Used);
+                        }
+                    }
+
                     if (string.Equals(GetActiveSceneName(), "Ship", StringComparison.Ordinal) && Player.instance != null)
                     {
                         for (int i = 0; i < snap.Props.Count; i++)
@@ -450,7 +623,7 @@ namespace ObraDinnCoop.Sync
             }
 
             string scene = GetActiveSceneName();
-            string objectPath = Util.GetObjectPath(prop.gameObject) ?? string.Empty;
+            string objectPath = CanonicalState.GetPropKey(prop);
             string boolParam = (prop.useInfo != null && prop.useInfo.boolParameterName != null)
                 ? prop.useInfo.boolParameterName
                 : string.Empty;
@@ -465,6 +638,7 @@ namespace ObraDinnCoop.Sync
             });
 
             SessionManager.SendReliable(MsgType.WorldPropUpdate, payload);
+            RecordSyncedPropState(objectPath, boolParam, boolValue, used);
 
             Dictionary<string, object> evt = new Dictionary<string, object>();
             evt["scene"] = scene;
@@ -498,6 +672,7 @@ namespace ObraDinnCoop.Sync
                 if (save.general.officePackageReady) officeFlags |= 2;
                 if (save.general.officeHaveRevealedBook) officeFlags |= 4;
                 if (save.general.officeEndedOnce) officeFlags |= 8;
+                if (save.general.bookVisitedLastPage) officeFlags |= 16;
             }
 
             List<string> inventory = new List<string>();
@@ -587,6 +762,50 @@ namespace ObraDinnCoop.Sync
                 return;
             }
 
+            // Anti-clobber guard: ignore stale (false, false) updates for a prop whose shared bool is already open or whose own used flag is already true.
+            if (!boolValue && !used)
+            {
+                bool sharedBool = false;
+                bool hasSharedBool = !string.IsNullOrEmpty(boolParam) &&
+                    _syncedAnimatorBools.TryGetValue(StripPropKeySuffix(objectPath) + "|" + boolParam, out sharedBool);
+                bool syncedBool;
+                bool syncedUsed;
+                bool hasSyncedProp = TryGetSyncedPropState(objectPath, out syncedBool, out syncedUsed);
+                bool staleByShared = hasSharedBool ? sharedBool : (hasSyncedProp && syncedBool);
+                if (staleByShared || (hasSyncedProp && syncedUsed))
+                {
+                    FlightRecorder.Record("world.prop.ignored_stale", evt);
+                    return;
+                }
+                Player pl = Player.instance;
+                if (pl != null && pl.hand != null && pl.hand.allPropsInLevel != null && !string.IsNullOrEmpty(objectPath))
+                {
+                    for (int i = 0; i < pl.hand.allPropsInLevel.Count; i++)
+                    {
+                        Prop localProp = pl.hand.allPropsInLevel[i];
+                        if (localProp == null || localProp.gameObject == null) continue;
+                        if (!string.Equals(CanonicalState.GetPropKey(localProp), objectPath, StringComparison.Ordinal)) continue;
+
+                        bool localBoolVal = false;
+                        string localParam = !string.IsNullOrEmpty(boolParam)
+                            ? boolParam
+                            : ((localProp.useInfo != null && localProp.useInfo.boolParameterName != null) ? localProp.useInfo.boolParameterName : string.Empty);
+                        if (localProp.animator != null && !string.IsNullOrEmpty(localParam) && HasAnimatorBoolParameter(localProp.animator, localParam))
+                        {
+                            try { localBoolVal = localProp.animator.GetBool(localParam); } catch { }
+                        }
+                        if (localBoolVal || GetPropUsed(localProp))
+                        {
+                            FlightRecorder.Record("world.prop.ignored_stale", evt);
+                            return;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            RecordSyncedPropState(objectPath, boolParam, boolValue, used);
+
             bool applied = false;
             using (ApplyGuard.Enter())
             {
@@ -599,13 +818,23 @@ namespace ObraDinnCoop.Sync
             }
         }
 
+        private static string StripPropKeySuffix(string propKey)
+        {
+            if (string.IsNullOrEmpty(propKey))
+            {
+                return string.Empty;
+            }
+            int hash = propKey.IndexOf('#');
+            return hash >= 0 ? propKey.Substring(0, hash) : propKey;
+        }
+
         private static string FormatFriendlyPropName(string objectPath)
         {
             if (string.IsNullOrEmpty(objectPath))
             {
                 return "an object";
             }
-            string raw = objectPath;
+            string raw = StripPropKeySuffix(objectPath);
             int pipe = raw.LastIndexOf('|');
             if (pipe >= 0 && pipe < raw.Length - 1)
             {
@@ -636,30 +865,82 @@ namespace ObraDinnCoop.Sync
                 return false;
             }
 
+            bool hasSuffix = objectPath.IndexOf('#') >= 0;
+            bool anyApplied = false;
             for (int i = 0; i < pl.hand.allPropsInLevel.Count; i++)
             {
                 Prop prop = pl.hand.allPropsInLevel[i];
                 if (prop == null || prop.gameObject == null) continue;
-                string path = Util.GetObjectPath(prop.gameObject);
-                if (!string.Equals(path, objectPath, StringComparison.Ordinal)) continue;
+                string basePath = Util.GetObjectPath(prop.gameObject) ?? string.Empty;
+                string key = hasSuffix ? CanonicalState.GetPropKey(prop) : basePath;
+                if (!string.Equals(key, objectPath, StringComparison.Ordinal)) continue;
 
-                if (prop.animator != null && !string.IsNullOrEmpty(boolParam))
+                if (prop.GetComponent<WatchBox>() != null)
                 {
-                    if (HasAnimatorBoolParameter(prop.animator, boolParam))
+                    if (boolValue && !used)
                     {
-                        try
+                        if (!IsLocalPropmasterUsing(prop))
                         {
-                            prop.animator.SetBool(boolParam, boolValue);
+                            _remoteWatchBoxPath = basePath;
                         }
-                        catch
+                    }
+                    else if (!boolValue && used)
+                    {
+                        if (string.Equals(_remoteWatchBoxPath, basePath, StringComparison.Ordinal))
                         {
+                            _remoteWatchBoxPath = null;
                         }
                     }
                 }
+
+                Animator anim = prop.animator != null ? prop.animator : prop.GetComponentInChildren<Animator>(true);
+                bool activeInHierarchy = prop.gameObject.activeInHierarchy;
+                bool hasAnim = anim != null;
+                bool animEnabled = anim != null && anim.isActiveAndEnabled;
+                bool boolBefore = false;
+                bool boolAfter = false;
+                if (hasAnim && !string.IsNullOrEmpty(boolParam) && animEnabled && HasAnimatorBoolParameter(anim, boolParam))
+                {
+                    try
+                    {
+                        boolBefore = anim.GetBool(boolParam);
+                    }
+                    catch
+                    {
+                    }
+                    try
+                    {
+                        anim.SetBool(boolParam, boolValue);
+                    }
+                    catch
+                    {
+                    }
+                    try
+                    {
+                        boolAfter = anim.GetBool(boolParam);
+                    }
+                    catch
+                    {
+                    }
+                }
                 SetPropUsed(prop, used);
-                return true;
+
+                Dictionary<string, object> appliedEvt = new Dictionary<string, object>();
+                appliedEvt["path"] = key;
+                appliedEvt["activeInHierarchy"] = activeInHierarchy;
+                appliedEvt["hasAnim"] = hasAnim;
+                appliedEvt["animEnabled"] = animEnabled;
+                appliedEvt["boolBefore"] = boolBefore;
+                appliedEvt["boolAfter"] = boolAfter;
+                appliedEvt["used"] = used;
+                FlightRecorder.Record("world.prop.applied", appliedEvt);
+                anyApplied = true;
+                if (hasSuffix)
+                {
+                    return true;
+                }
             }
-            return false;
+            return anyApplied;
         }
 
         private static void ApplyRemoteInventoryAndStats(int era, byte officeFlags, List<string> inventory, List<KeyValuePair<string, int>> stats)
@@ -722,6 +1003,24 @@ namespace ObraDinnCoop.Sync
                         string sid = stats[i].Key;
                         if (string.IsNullOrEmpty(sid) || IsLocalOnlyStat(sid)) continue;
                         save.SetStat(sid, stats[i].Value);
+                    }
+                }
+
+                if (save.general != null)
+                {
+                    if ((officeFlags & 16) != 0 || gainedWatch || (raw != null && raw.inventory != null && raw.inventory.Contains("watch")))
+                    {
+                        save.general.bookVisitedLastPage = true;
+                    }
+                }
+
+                if (gainedWatch)
+                {
+                    _remoteWatchBoxPath = null;
+                    _pendingWatchPickupSync = true;
+                    if (SyncTakenPropPickupsInScene())
+                    {
+                        _pendingWatchPickupSync = false;
                     }
                 }
 
@@ -912,7 +1211,8 @@ namespace ObraDinnCoop.Sync
                 Prop pr = props[i];
                 if (pr == null || pr.gameObject == null) continue;
                 string p = Util.GetObjectPath(pr.gameObject) ?? string.Empty;
-                if (string.Equals(p, query, StringComparison.Ordinal))
+                string key = CanonicalState.GetPropKey(pr);
+                if (string.Equals(key, query, StringComparison.Ordinal) || string.Equals(p, query, StringComparison.Ordinal))
                 {
                     return pr;
                 }
@@ -989,6 +1289,143 @@ namespace ObraDinnCoop.Sync
             }
         }
 
+        private static bool GetPropUsed(Prop prop)
+        {
+            if (!_propUsedFieldResolved)
+            {
+                _propUsedField = typeof(Prop).GetField("used", BindingFlags.Instance | BindingFlags.NonPublic);
+                _propUsedFieldResolved = true;
+            }
+            if (_propUsedField == null || prop == null)
+            {
+                return false;
+            }
+            try
+            {
+                object val = _propUsedField.GetValue(prop);
+                return val is bool && (bool)val;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static Prop GetPropmasterProp(Propmaster pm)
+        {
+            if (!_propmasterPropResolved)
+            {
+                _propmasterPropField = typeof(Propmaster).GetField("prop", BindingFlags.Instance | BindingFlags.NonPublic);
+                _propmasterPropResolved = true;
+            }
+            if (_propmasterPropField == null || pm == null)
+            {
+                return null;
+            }
+            try
+            {
+                return _propmasterPropField.GetValue(pm) as Prop;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static bool IsLocalPropmasterUsing(Prop prop)
+        {
+            if (prop == null || Player.instance == null)
+            {
+                return false;
+            }
+            Propmaster pm = Player.instance.GetComponent<Propmaster>();
+            if (pm == null)
+            {
+                return false;
+            }
+            return GetPropmasterProp(pm) == prop;
+        }
+
+        private static bool SyncTakenPropPickupsInScene()
+        {
+            SaveData save = null;
+            try { save = SaveData.it; } catch { }
+            if (save == null)
+            {
+                return false;
+            }
+
+            if (!_pickupTakenResolved)
+            {
+                _pickupTakenField = typeof(PropPickup).GetField("taken", BindingFlags.Instance | BindingFlags.NonPublic);
+                _pickupTakenResolved = true;
+            }
+            if (!_pickupAnimatorResolved)
+            {
+                _pickupAnimatorField = typeof(PropPickup).GetField("modelAnimator", BindingFlags.Instance | BindingFlags.NonPublic);
+                _pickupAnimatorResolved = true;
+            }
+
+            bool watchBoxHandled = false;
+            try
+            {
+                PropPickup[] pickups = UnityEngine.Object.FindObjectsOfType<PropPickup>();
+                if (pickups == null) return false;
+                for (int i = 0; i < pickups.Length; i++)
+                {
+                    PropPickup pp = pickups[i];
+                    if (pp == null || string.IsNullOrEmpty(pp.inventoryId)) continue;
+                    if (!save.HaveInventory(pp.inventoryId)) continue;
+
+                    bool isWatchBox = pp.GetComponent<WatchBox>() != null;
+
+                    bool alreadyTaken = false;
+                    if (_pickupTakenField != null)
+                    {
+                        try
+                        {
+                            object tval = _pickupTakenField.GetValue(pp);
+                            alreadyTaken = tval is bool && (bool)tval;
+                        }
+                        catch { }
+                    }
+                    if (alreadyTaken)
+                    {
+                        if (isWatchBox) watchBoxHandled = true;
+                        continue;
+                    }
+
+                    if (_pickupTakenField != null)
+                    {
+                        try { _pickupTakenField.SetValue(pp, true); } catch { }
+                    }
+
+                    if (!string.IsNullOrEmpty(pp.postTakenAnimState))
+                    {
+                        Animator anim = null;
+                        if (_pickupAnimatorField != null)
+                        {
+                            try { anim = _pickupAnimatorField.GetValue(pp) as Animator; } catch { }
+                        }
+                        if (anim == null)
+                        {
+                            anim = pp.GetComponentInChildren<Animator>();
+                        }
+                        if (anim != null)
+                        {
+                            try { anim.Play(pp.postTakenAnimState); } catch { }
+                        }
+                    }
+
+                    if (isWatchBox) watchBoxHandled = true;
+                }
+            }
+            catch
+            {
+            }
+            return watchBoxHandled;
+        }
+
         private static void EmitToast(string message)
         {
             if (string.IsNullOrEmpty(message)) return;
@@ -1014,40 +1451,115 @@ namespace ObraDinnCoop.Sync
             return string.Empty;
         }
 
+        private sealed class PropBoolState
+        {
+            public Prop Prop;
+            public string BoolParam;
+            public bool BoolBefore;
+        }
+
         [HarmonyPatch(typeof(Propmaster), "StartSequence", new Type[] { typeof(Prop) })]
         private static class PatchPropmasterStartSequence
         {
-            private static void Postfix(Prop prop_)
+            private static void Prefix(Prop prop_, out bool __state)
             {
-                if (IsDropped || !SessionManager.IsConnected || ApplyGuard.IsActive || prop_ == null)
+                __state = false;
+                if (IsDropped || !SessionManager.IsConnected || ApplyGuard.IsActive || prop_ == null || prop_.animator == null)
                 {
                     return;
                 }
-                // Read actual animator bool state instead of hardcoding true prematurely
-                // (Propmaster may still be in MovingIntoPosition before toggling the prop).
-                bool boolVal = false;
                 string boolParam = (prop_.useInfo != null && prop_.useInfo.boolParameterName != null)
                     ? prop_.useInfo.boolParameterName
                     : string.Empty;
-                if (prop_.animator != null && !string.IsNullOrEmpty(boolParam) && HasAnimatorBoolParameter(prop_.animator, boolParam))
+                if (string.IsNullOrEmpty(boolParam) || !HasAnimatorBoolParameter(prop_.animator, boolParam))
                 {
-                    try { boolVal = prop_.animator.GetBool(boolParam); } catch { }
+                    return;
                 }
-                bool used = false;
-                try
+                try { __state = prop_.animator.GetBool(boolParam); } catch { }
+            }
+
+            private static void Postfix(Prop prop_, bool __state)
+            {
+                if (IsDropped || !SessionManager.IsConnected || ApplyGuard.IsActive || prop_ == null || prop_.animator == null)
                 {
-                    if (!_propUsedFieldResolved)
+                    return;
+                }
+                string boolParam = (prop_.useInfo != null && prop_.useInfo.boolParameterName != null)
+                    ? prop_.useInfo.boolParameterName
+                    : string.Empty;
+                if (string.IsNullOrEmpty(boolParam) || !HasAnimatorBoolParameter(prop_.animator, boolParam))
+                {
+                    return;
+                }
+                bool after = false;
+                try { after = prop_.animator.GetBool(boolParam); } catch { return; }
+                if (after != __state)
+                {
+                    BroadcastPropUpdate(prop_, after, GetPropUsed(prop_));
+                }
+            }
+        }
+
+        [HarmonyPatch(typeof(Propmaster), "Update")]
+        private static class PatchPropmasterUpdate
+        {
+            private static void Prefix(Propmaster __instance, out PropBoolState __state)
+            {
+                __state = null;
+                if (IsDropped || !SessionManager.IsConnected || ApplyGuard.IsActive || __instance == null)
+                {
+                    return;
+                }
+                Prop prop = GetPropmasterProp(__instance);
+                if (prop == null || prop.animator == null)
+                {
+                    return;
+                }
+                string boolParam = (prop.useInfo != null && prop.useInfo.boolParameterName != null)
+                    ? prop.useInfo.boolParameterName
+                    : string.Empty;
+                if (string.IsNullOrEmpty(boolParam) || !HasAnimatorBoolParameter(prop.animator, boolParam))
+                {
+                    return;
+                }
+                bool before = false;
+                try { before = prop.animator.GetBool(boolParam); } catch { return; }
+                PropBoolState st = new PropBoolState();
+                st.Prop = prop;
+                st.BoolParam = boolParam;
+                st.BoolBefore = before;
+                __state = st;
+            }
+
+            private static void Postfix(Propmaster __instance, PropBoolState __state)
+            {
+                if (__state == null || IsDropped || !SessionManager.IsConnected || ApplyGuard.IsActive || __state.Prop == null || __state.Prop.animator == null)
+                {
+                    return;
+                }
+                bool after = false;
+                try { after = __state.Prop.animator.GetBool(__state.BoolParam); } catch { return; }
+                if (after != __state.BoolBefore)
+                {
+                    BroadcastPropUpdate(__state.Prop, after, GetPropUsed(__state.Prop));
+                }
+            }
+        }
+
+        [HarmonyPatch(typeof(WatchBox), "OnAnimEvent", new Type[] { typeof(string) })]
+        private static class PatchWatchBoxOnAnimEvent
+        {
+            private static bool Prefix(WatchBox __instance, string id)
+            {
+                if (__instance != null && !string.IsNullOrEmpty(_remoteWatchBoxPath) &&
+                    string.Equals(Util.GetObjectPath(__instance.gameObject), _remoteWatchBoxPath, StringComparison.Ordinal))
+                {
+                    if (id == "tookbook" || id == "nearend")
                     {
-                        _propUsedField = typeof(Prop).GetField("used", BindingFlags.Instance | BindingFlags.NonPublic);
-                        _propUsedFieldResolved = true;
-                    }
-                    if (_propUsedField != null)
-                    {
-                        used = (bool)_propUsedField.GetValue(prop_);
+                        return false;
                     }
                 }
-                catch { }
-                BroadcastPropUpdate(prop_, boolVal, used);
+                return true;
             }
         }
 
@@ -1075,6 +1587,19 @@ namespace ObraDinnCoop.Sync
         [HarmonyPatch(typeof(PropPickup), "ApplyTaken")]
         private static class PatchPropPickupApplyTaken
         {
+            private static bool Prefix(PropPickup __instance)
+            {
+                if (__instance != null && !ApplyGuard.IsActive &&
+                    __instance.GetComponent<WatchBox>() != null &&
+                    !string.IsNullOrEmpty(_remoteWatchBoxPath) &&
+                    string.Equals(Util.GetObjectPath(__instance.gameObject), _remoteWatchBoxPath, StringComparison.Ordinal) &&
+                    SaveData.it != null && !SaveData.it.HaveInventory(__instance.inventoryId))
+                {
+                    return false;
+                }
+                return true;
+            }
+
             private static void Postfix(PropPickup __instance)
             {
                 if (IsDropped || !SessionManager.IsConnected || ApplyGuard.IsActive)

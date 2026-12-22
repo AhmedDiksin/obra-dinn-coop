@@ -158,6 +158,30 @@ namespace ObraDinnCoop.Sync
             return id;
         }
 
+        public static string GetPropKey(Prop prop)
+        {
+            if (prop == null || prop.gameObject == null)
+            {
+                return string.Empty;
+            }
+            string path = Util.GetObjectPath(prop.gameObject) ?? string.Empty;
+            Prop[] comps = prop.gameObject.GetComponents<Prop>();
+            if (comps == null || comps.Length <= 1)
+            {
+                return path;
+            }
+            int idx = -1;
+            for (int i = 0; i < comps.Length; i++)
+            {
+                if (ReferenceEquals(comps[i], prop))
+                {
+                    idx = i;
+                    break;
+                }
+            }
+            return path + "#p" + idx + ":" + (prop.rootInScene ?? string.Empty) + ":" + (prop.prefixInScene ?? string.Empty);
+        }
+
         public static CanonicalSnapshot Capture()
         {
             CanonicalSnapshot snap = new CanonicalSnapshot();
@@ -364,31 +388,50 @@ namespace ObraDinnCoop.Sync
                             {
                                 continue;
                             }
-                            string path = Util.GetObjectPath(prop.gameObject);
+                            string key = GetPropKey(prop);
                             string boolParam = (prop.useInfo != null && prop.useInfo.boolParameterName != null)
                                 ? prop.useInfo.boolParameterName
                                 : string.Empty;
+                            Animator anim = prop.animator != null ? prop.animator : prop.GetComponentInChildren<Animator>(true);
                             bool boolVal = false;
-                            if (prop.animator != null && !string.IsNullOrEmpty(boolParam))
+                            bool activeAndReady = prop.gameObject.activeInHierarchy && anim != null && anim.isActiveAndEnabled;
+                            if (activeAndReady && !string.IsNullOrEmpty(boolParam))
                             {
                                 try
                                 {
-                                    boolVal = prop.animator.GetBool(boolParam);
+                                    boolVal = anim.GetBool(boolParam);
                                 }
                                 catch
                                 {
                                 }
                             }
+                            bool usedVal = GetPropUsed(prop);
+                            if (!activeAndReady)
+                            {
+                                bool syncedBool;
+                                bool syncedUsed;
+                                if (WorldSync.TryGetSyncedPropState(key, out syncedBool, out syncedUsed))
+                                {
+                                    boolVal = syncedBool;
+                                    usedVal = syncedUsed;
+                                }
+                            }
                             CanonicalSnapshot.PropEntry pe = new CanonicalSnapshot.PropEntry();
-                            pe.ObjectPath = path ?? string.Empty;
+                            pe.ObjectPath = key;
                             pe.BoolParam = boolParam;
                             pe.BoolValue = boolVal;
-                            pe.Used = GetPropUsed(prop);
+                            pe.Used = usedVal;
                             props.Add(pe);
                         }
                         props.Sort(delegate(CanonicalSnapshot.PropEntry a, CanonicalSnapshot.PropEntry b)
                         {
-                            return string.Compare(a.ObjectPath, b.ObjectPath, StringComparison.Ordinal);
+                            int cmp = string.Compare(a.ObjectPath, b.ObjectPath, StringComparison.Ordinal);
+                            if (cmp != 0) return cmp;
+                            cmp = string.Compare(a.BoolParam, b.BoolParam, StringComparison.Ordinal);
+                            if (cmp != 0) return cmp;
+                            cmp = a.BoolValue.CompareTo(b.BoolValue);
+                            if (cmp != 0) return cmp;
+                            return a.Used.CompareTo(b.Used);
                         });
                         snap.Props = props;
                     }
@@ -441,6 +484,11 @@ namespace ObraDinnCoop.Sync
                             rawData.inventory.Add(item);
                         }
                     }
+                }
+
+                if (gen != null && snap.Inventory != null && snap.Inventory.Contains("watch"))
+                {
+                    gen.bookVisitedLastPage = true;
                 }
 
                 // Apply stats (excluding local #dia-*).

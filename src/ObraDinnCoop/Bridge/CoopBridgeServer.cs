@@ -563,6 +563,35 @@ namespace ObraDinnCoop.Bridge
                 d["screenW"] = Screen.width;
                 d["screenH"] = Screen.height;
                 d["timeScale"] = Time.timeScale;
+                d["bookOpen"] = BookSync.IsBookOpen();
+                try
+                {
+                    d["bookVisitedLastPage"] = SaveData.it != null && SaveData.it.generalRo != null && SaveData.it.generalRo.bookVisitedLastPage;
+                }
+                catch
+                {
+                    d["bookVisitedLastPage"] = false;
+                }
+                bool examinerActive = false;
+                string examiningFaceId = string.Empty;
+                try
+                {
+                    if (Game.instance != null && Game.instance.playSceneRoot != null &&
+                        Game.instance.playSceneRoot.oneBit != null &&
+                        Game.instance.playSceneRoot.oneBit.linedSettings != null)
+                    {
+                        examinerActive = Game.instance.playSceneRoot.oneBit.linedSettings.examine;
+                    }
+                    if (Book.bootRequest != null && !string.IsNullOrEmpty(Book.bootRequest.examiningFaceId))
+                    {
+                        examiningFaceId = Book.bootRequest.examiningFaceId;
+                    }
+                }
+                catch
+                {
+                }
+                d["examinerActive"] = examinerActive;
+                d["examiningFaceId"] = examiningFaceId;
                 if (Player.instance != null)
                 {
                     Vector3 fp = Player.instance.footPos;
@@ -574,10 +603,27 @@ namespace ObraDinnCoop.Bridge
                     pd["yaw"] = Math.Round(euler.y, 3);
                     pd["pitch"] = Math.Round(euler.x, 3);
                     d["player"] = pd;
+                    bool zoomActive = false;
+                    float fovT = 1f;
+                    try
+                    {
+                        if (Player.instance.mainCamera != null)
+                        {
+                            fovT = Player.cameraFovT;
+                            zoomActive = fovT < 0.85f;
+                        }
+                    }
+                    catch
+                    {
+                    }
+                    d["zoomActive"] = zoomActive;
+                    d["cameraFovT"] = Math.Round(fovT, 3);
                 }
                 else
                 {
                     d["player"] = null;
+                    d["zoomActive"] = false;
+                    d["cameraFovT"] = 1.0;
                 }
                 return d;
             });
@@ -918,6 +964,43 @@ namespace ObraDinnCoop.Bridge
                 FocusAndInput.ClearSyntheticInputs();
                 Dictionary<string, object> d = new Dictionary<string, object>();
                 d["cleared"] = true;
+                return d;
+            });
+
+            Register("save.flush", delegate(Dictionary<string, object> p)
+            {
+                if (SaveData.it == null) throw new InvalidOperationException("SaveData not initialized");
+                string slot = SimpleJson.GetString(p, "slot", string.Empty);
+                if (!string.IsNullOrEmpty(slot))
+                {
+                    Settings.activeSaveId = slot;
+                }
+                else if (string.IsNullOrEmpty(Settings.activeSaveId))
+                {
+                    Settings.activeSaveId = "P1";
+                }
+                if (Player.instance != null)
+                {
+                    Player.Spot spot = new Player.Spot();
+                    Player.instance.FillSpot(spot);
+                    if (!string.IsNullOrEmpty(_cachedScene) && _cachedScene.StartsWith("d0", StringComparison.OrdinalIgnoreCase))
+                    {
+                        SaveData.it.SetPlayerMomentSpot(_cachedScene, spot);
+                    }
+                    else if (string.Equals(_cachedScene, "Ship", StringComparison.OrdinalIgnoreCase))
+                    {
+                        SaveData.it.SetPlayerExploringSpot(spot);
+                    }
+                }
+                Game.SaveActive(Game.SaveMilestone.Normal);
+                string savePath = Path.Combine(CoopConfig.SaveDir, "ObraDinnSave-" + Settings.activeSaveId + ".txt");
+                long bytes = File.Exists(savePath) ? new FileInfo(savePath).Length : 0L;
+                Dictionary<string, object> d = new Dictionary<string, object>();
+                d["slot"] = Settings.activeSaveId;
+                d["scene"] = _cachedScene;
+                d["path"] = savePath;
+                d["exists"] = bytes > 0L;
+                d["bytes"] = bytes;
                 return d;
             });
 

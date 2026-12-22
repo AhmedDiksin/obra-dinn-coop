@@ -240,7 +240,7 @@ namespace ObraDinnCoop.Sync
             }
         }
 
-        private static bool IsBookOpen()
+        public static bool IsBookOpen()
         {
             return Book.active != null && Book.active.isActiveAndEnabled;
         }
@@ -1074,6 +1074,7 @@ namespace ObraDinnCoop.Sync
                 res["inAnim"] = inAnim;
                 res["topPopup"] = topPopup;
                 res["bookmark"] = bookmark;
+                res["bookVisitedLastPage"] = SaveData.it != null && SaveData.it.generalRo != null && SaveData.it.generalRo.bookVisitedLastPage;
                 res["solvedCount"] = solvedCount;
                 res["zoneUnsolvedCount"] = zoneUnsolvedCount;
                 res["fateRevision"] = (int)SessionManager.FateRevision;

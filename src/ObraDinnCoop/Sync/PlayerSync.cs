@@ -595,10 +595,6 @@ namespace ObraDinnCoop.Sync
                         b.Expand(0.8f);
                         if (b.Contains(pt) || (col != null && (col.transform == cb.transform || col.transform.IsChildOf(cb.transform))))
                         {
-                            if (!string.IsNullOrEmpty(cb.visitMomentId))
-                            {
-                                return "Corpse (" + cb.visitMomentId + ")";
-                            }
                             return "Corpse";
                         }
                     }
@@ -617,7 +613,7 @@ namespace ObraDinnCoop.Sync
                     if (prop == null) prop = col.GetComponentInChildren<Prop>();
                     if (prop != null && !string.IsNullOrEmpty(prop.name))
                     {
-                        return prop.name;
+                        return FormatFriendlyPingPropName(prop.name);
                     }
                 }
                 catch
@@ -634,7 +630,7 @@ namespace ObraDinnCoop.Sync
                     if (face == null) face = col.GetComponentInChildren<Face>();
                     if (face != null && !string.IsNullOrEmpty(face.crewId))
                     {
-                        return "Crew: " + face.crewId;
+                        return "Person";
                     }
                 }
                 Face[] faces = UnityEngine.Object.FindObjectsOfType<Face>();
@@ -655,7 +651,7 @@ namespace ObraDinnCoop.Sync
                     }
                     if (!string.IsNullOrEmpty(bestCrew))
                     {
-                        return "Crew: " + bestCrew;
+                        return "Person";
                     }
                 }
             }
@@ -663,12 +659,26 @@ namespace ObraDinnCoop.Sync
             {
             }
 
-            // 4. Fallback to hit object name
-            if (col != null && col.gameObject != null && !string.IsNullOrEmpty(col.gameObject.name))
-            {
-                return col.gameObject.name;
-            }
+            // 4. Fallback without leaking internal GameObject names
             return "Clue";
+        }
+
+        private static string FormatFriendlyPingPropName(string rawName)
+        {
+            if (string.IsNullOrEmpty(rawName))
+            {
+                return "Object";
+            }
+            string lower = rawName.ToLowerInvariant();
+            if (lower.Contains("watchbox")) return "Watch Box";
+            if (lower.Contains("door")) return "Door";
+            if (lower.Contains("gate")) return "Gate";
+            if (lower.Contains("grate")) return "Grate";
+            if (lower.Contains("hatch")) return "Hatch";
+            if (lower.Contains("drawer")) return "Drawer";
+            if (lower.Contains("lantern")) return "Lantern";
+            if (lower.Contains("chest") || lower.Contains("trunk")) return "Trunk";
+            return "Object";
         }
 
         private static int GetPingRaycastMask()
