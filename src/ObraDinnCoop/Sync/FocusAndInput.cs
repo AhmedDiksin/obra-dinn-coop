@@ -258,6 +258,10 @@ namespace ObraDinnCoop.Sync
             {
                 ApplyConfiguredResolution();
             }
+            else if (ShouldApplyDefaultResolution())
+            {
+                ApplyDefaultResolution();
+            }
             else
             {
                 ApplyFrameRateFromCommandLine();
@@ -1120,6 +1124,46 @@ namespace ObraDinnCoop.Sync
             }
         }
 
+        private static bool ShouldApplyDefaultResolution()
+        {
+            return !CoopConfig.IsTestMode && !CoopConfig.HasResOverride && CoopConfig.DefaultWidth > 0 && CoopConfig.DefaultHeight > 0;
+        }
+
+        private static void ApplyDefaultResolution()
+        {
+            int w = CoopConfig.DefaultWidth;
+            int h = CoopConfig.DefaultHeight;
+            try
+            {
+                UnityEngine.Resolution[] all = Screen.resolutions;
+                if (all != null && all.Length > 0)
+                {
+                    int maxW = 0;
+                    int maxH = 0;
+                    for (int i = 0; i < all.Length; i++)
+                    {
+                        if (all[i].width > maxW || (all[i].width == maxW && all[i].height > maxH))
+                        {
+                            maxW = all[i].width;
+                            maxH = all[i].height;
+                        }
+                    }
+                    if (maxW > 0 && maxH > 0 && (w > maxW || h > maxH))
+                    {
+                        w = maxW;
+                        h = maxH;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            bool full = Screen.fullScreen;
+            Screen.SetResolution(w, h, full);
+            Plugin.LogInfo(string.Format("Resolution configured: {0}x{1} {2}", w, h, full ? "fullscreen" : "windowed"));
+            ApplyFrameRateFromCommandLine();
+        }
+
         public static void ApplyConfiguredResolution()
         {
             int w = CoopConfig.ResWidth;
@@ -1199,17 +1243,22 @@ namespace ObraDinnCoop.Sync
         {
             private static bool Prefix()
             {
-                if (!CoopConfig.HasResOverride)
+                if (CoopConfig.HasResOverride)
                 {
-                    return true;
+                    ApplyConfiguredResolution();
+                    return false;
                 }
-                ApplyConfiguredResolution();
-                return false;
+                if (ShouldApplyDefaultResolution())
+                {
+                    ApplyDefaultResolution();
+                    return false;
+                }
+                return true;
             }
 
             private static void Postfix()
             {
-                if (!CoopConfig.HasResOverride)
+                if (!CoopConfig.HasResOverride && !ShouldApplyDefaultResolution())
                 {
                     ApplyFrameRateFromCommandLine();
                 }

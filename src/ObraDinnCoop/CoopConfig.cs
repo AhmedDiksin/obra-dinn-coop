@@ -22,6 +22,8 @@ namespace ObraDinnCoop
         /// <summary>--coop-steam=0|1; null when not given.</summary>
         public static bool? SteamOverride { get; private set; }
         public static bool UncapFrameRate = true;
+        public static int DefaultWidth = 2560;
+        public static int DefaultHeight = 1440;
         public static int ResWidth { get; private set; }
         public static int ResHeight { get; private set; }
 

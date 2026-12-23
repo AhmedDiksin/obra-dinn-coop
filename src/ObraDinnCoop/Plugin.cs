@@ -52,6 +52,10 @@ namespace ObraDinnCoop
             SaveIsolation.Initialize();
             CoopConfig.UncapFrameRate = Config.Bind("Graphics", "UncapFrameRate", true,
                 "Uncap frame rate (overrides the game's default 60 FPS cap for high-refresh monitors). Explicit -30fps/-60fps/-syncfps/-freefps launch flags still take priority.").Value;
+            CoopConfig.DefaultWidth = Config.Bind("Graphics", "DefaultWidth", 2560,
+                "Default output width in pixels (clamped to monitor max resolution if smaller). Set to 0 to use the game's default.").Value;
+            CoopConfig.DefaultHeight = Config.Bind("Graphics", "DefaultHeight", 1440,
+                "Default output height in pixels (clamped to monitor max resolution if smaller). Set to 0 to use the game's default.").Value;
             FocusAndInput.Initialize();
             FlightRecorder.Initialize(CoopConfig.AutoHostPort > 0 ? "host" : (CoopConfig.AutoJoinPort > 0 ? "client" : "solo"));
             SessionManager.Initialize();
