@@ -57,6 +57,112 @@ namespace ObraDinnCoop.Sync
         // One-frame grace suppression when closing overlay via Escape/Enter so keys never leak.
         private static int _suppressUntilFrame = -1;
         private static bool _wasPreventingCursorLock;
+        private static float _lastJoystickInputRealTime = -100f;
+        private static bool _rewiredReflectionResolved;
+        private static PropertyInfo _piReInputIsReady;
+        private static PropertyInfo _piReInputControllers;
+        private static MethodInfo _miGetLastActiveController;
+        private static PropertyInfo _piControllerType;
+
+        private static void ResolveRewiredReflection()
+        {
+            if (_rewiredReflectionResolved)
+            {
+                return;
+            }
+            _rewiredReflectionResolved = true;
+            try
+            {
+                Type reInputType = Type.GetType("Rewired.ReInput, Rewired_Core");
+                if (reInputType == null)
+                {
+                    return;
+                }
+                _piReInputIsReady = reInputType.GetProperty("isReady", BindingFlags.Public | BindingFlags.Static);
+                _piReInputControllers = reInputType.GetProperty("controllers", BindingFlags.Public | BindingFlags.Static);
+                if (_piReInputControllers != null && _piReInputControllers.PropertyType != null)
+                {
+                    _miGetLastActiveController = _piReInputControllers.PropertyType.GetMethod("GetLastActiveController", Type.EmptyTypes);
+                    if (_miGetLastActiveController != null && _miGetLastActiveController.ReturnType != null)
+                    {
+                        _piControllerType = _miGetLastActiveController.ReturnType.GetProperty("type", BindingFlags.Public | BindingFlags.Instance);
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static bool IsUsingController()
+        {
+            try
+            {
+                ResolveRewiredReflection();
+                if (_piReInputIsReady != null && _piReInputControllers != null && _miGetLastActiveController != null && _piControllerType != null)
+                {
+                    object readyObj = _piReInputIsReady.GetValue(null, null);
+                    if (readyObj is bool && (bool)readyObj)
+                    {
+                        object ctrls = _piReInputControllers.GetValue(null, null);
+                        if (ctrls != null)
+                        {
+                            object last = _miGetLastActiveController.Invoke(ctrls, null);
+                            if (last != null)
+                            {
+                                object ctype = _piControllerType.GetValue(last, null);
+                                if (ctype != null)
+                                {
+                                    return string.Equals(ctype.ToString(), "Joystick", StringComparison.Ordinal);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return (Time.realtimeSinceStartup - _lastJoystickInputRealTime) < 15f;
+        }
+
+        public static string GetFollowBookPromptKey()
+        {
+            return IsUsingController() ? "R3" : "F";
+        }
+
+        public static string GetPingPromptKey()
+        {
+            return IsUsingController() ? "L3" : "G";
+        }
+
+        public static bool ConsumeFollowBookPressed()
+        {
+            if (IsGameInputSuppressed)
+            {
+                return false;
+            }
+            bool joy = Input.GetKeyDown(KeyCode.JoystickButton9);
+            if (joy)
+            {
+                _lastJoystickInputRealTime = Time.realtimeSinceStartup;
+            }
+            return joy || Input.GetKeyDown(KeyCode.F) || ConsumeSyntheticKeyDown(KeyCode.F);
+        }
+
+        public static bool ConsumePingPressed()
+        {
+            if (IsGameInputSuppressed)
+            {
+                return false;
+            }
+            bool joy = Input.GetKeyDown(KeyCode.JoystickButton8);
+            if (joy)
+            {
+                _lastJoystickInputRealTime = Time.realtimeSinceStartup;
+            }
+            return joy || Input.GetKeyDown(KeyCode.G) || ConsumeSyntheticKeyDown(KeyCode.G);
+        }
 
         // Cached reflection fields for MouseLook NaN guard.
         private static bool _mouseLookFieldsResolved;
@@ -653,6 +759,31 @@ namespace ObraDinnCoop.Sync
                 QueueSyntheticKeyDown(KeyCode.F8);
                 return true;
             }
+            if (k == "f9")
+            {
+                QueueSyntheticKeyDown(KeyCode.F9);
+                return true;
+            }
+            if (k == "f" || k == "r3")
+            {
+                if (overlayOpen)
+                {
+                    if (k == "f") CoopOverlayUI.QueueSyntheticTypeText("f");
+                }
+                else
+                {
+                    QueueSyntheticKeyDown(KeyCode.F);
+                }
+                return true;
+            }
+            if (k == "l3")
+            {
+                if (!overlayOpen)
+                {
+                    QueueSyntheticKeyDown(KeyCode.G);
+                }
+                return true;
+            }
             if (k == "t")
             {
                 if (overlayOpen)
@@ -768,7 +899,7 @@ namespace ObraDinnCoop.Sync
             }
 
             // Primary Interact / Watch / Skip Dialog.
-            if (k == "e" || k == "f")
+            if (k == "e")
             {
                 QueueTimedButton(4, endTime);
                 return true;

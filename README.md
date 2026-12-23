@@ -6,14 +6,14 @@ Explore the ship together in real time, share clues and logbook deductions, and 
 
 ## Features
 
-- **Steam invites, no port forwarding**: Host a friends-only Steam lobby from the `F8` menu, invite a friend from the in-game list, and play over Valve's relay network.
+- **Steam invites, no port forwarding**: Host a friends-only Steam lobby from the native **Title / Pause -> Co-op** menu, invite a friend from the in-game list, and play over Valve's relay network.
 - **Authentic native 1-bit rigged investigator model**: Reconstructed from an existing in-game 1,827-vert `OneBit/Human` humanoid rig (67 bones) with grounded stance, procedural walking stride, idle breathing, head look tracking, crouch, `< 0.65m` close-range camera cull, open 2-page 1-bit ledger pose, and cloned native pocket watch pose.
-- **3D Clue Pings (`G` key)**: Drop a native 1-bit sparkle beacon with a world tag and toast alert so your partner can immediately spot points of interest.
-- **Collaborative Shared Logbook & Deductions**: Keep both logbooks open simultaneously without freezing your partner. Shares bookmarks, live deduction edits, host-authoritative conflict resolution, synchronized confirmation locks, and spoiler-safe update toasts.
+- **3D Clue Pings (`L3` / `G`)**: Drop a native 1-bit sparkle beacon with a world tag and toast alert so your partner can immediately spot points of interest.
+- **Collaborative Shared Logbook & On-Command Page Follow (`R3` / `F`)**: Keep both logbooks open simultaneously without freezing your partner. Shares bookmarks, live deduction edits, host-authoritative conflict resolution, synchronized confirmation locks, and spoiler-safe update toasts. When your partner opens or turns a page in their Logbook, a subtle spoiler-free prompt lets you jump straight to their page on command with **`R3`** (controller) or **`F`** (keyboard) — plus an optional Auto-Follow toggle in the Co-op menu.
 - **Synchronized Pocket-Watch Memory Investigations**: Either Host or Guest can initiate or exit a memory scene. Host-authoritative lockstep transitions place the Guest at a safe non-overlapping offset (`0.85m`) and automatically close open logbooks before switching scenes.
 - **Synchronized World & Progression**: Shares tool unlocks, doors/props, and unlocked ship areas across both players.
 - **Seamless Disconnect & Rejoin Catch-Up**: A full canonical snapshot pulls a rejoining partner directly into the active scene with identical world and logbook state.
-- **Minimalist 1-bit Monochrome Overlay**: Unobtrusive `F8` co-op menu, `T` quick chat, top-right partner status and RTT pill, and bottom-left toast stack styled to match the game's 1-bit aesthetic.
+- **Native 1-bit Co-op Menu (no external overlay)**: Host, join, invite Steam friends, toggle HUD/auto-follow, and view controls directly inside Obra Dinn's native Title and Pause menus — fully navigable by controller (D-pad/Stick, A/B, LB/RB) or mouse/keyboard. Minimalist corner status pill, bottom-left toast stack, bottom-right partner book prompt, and optional `T` quick chat match the game's 1-bit palette.
 
 ## Installation
 
@@ -41,13 +41,13 @@ Explore the ship together in real time, share clues and logbook deductions, and 
 Both players need Steam running and logged in, and the same version of this mod.
 
 1. **Both players start the game first.** The mod connects to Steam on its own; Steam shows you as playing *Spacewar*.
-2. **Host:** press `F8` and click **INVITE** next to your friend. This opens the lobby and sends the invite.
-3. **Guest:** press `F8` and click **JOIN**, or accept the invite in Steam chat.
+2. **Host:** open **Co-op** from the **Title** or **Pause** menu and select **Steam Friends** -> **INVITE** (or **Host on Steam**).
+3. **Guest:** open **Co-op** from the **Title** or **Pause** menu and accept the invite or select **Steam Friends** -> **JOIN** (or accept the invite in Steam chat).
 
 Good to know:
 
 - Start the game *before* accepting an invite. If the game is closed, Steam opens the real Spacewar instead.
-- If invites don't arrive, the host can click **COPY LOBBY CODE** and send the code; the guest pastes it into **JOIN IP** and clicks **JOIN**.
+- If invites don't arrive, the host can select **Copy Lobby Code** and send the code; the guest chooses **Direct IP / Lobby Code...** -> **Join Clipboard** (or **Enter IP or Lobby Code...**).
 - The lobby is friends-only and holds two players.
 - To turn Steam off, set `Enabled = false` under `[Steam]` in `BepInEx/config/com.obra-dinn-coop.mod.cfg`.
 
@@ -55,15 +55,13 @@ The mod uses AppID 480 (*Spacewar*, Valve's public sample app), the usual way fo
 
 ### Hosting by IP
 
-1. Launch the game and press **`F8`** to open the Co-op menu.
-2. Enter your nickname and a UDP port (default: **`27777`**).
-3. Click **`HOST`**.
+1. Open **Co-op** from the **Title** or **Pause** menu.
+2. Select **Direct IP / Lobby Code...** -> **Port** (default: **`27777`**) -> **Host UDP**.
 
 ### Joining by IP
 
-1. Launch the game and press **`F8`**.
-2. Enter the Host's IP address and UDP port (default: **`27777`**).
-3. Click **`JOIN`**.
+1. Open **Co-op** from the **Title** or **Pause** menu.
+2. Select **Direct IP / Lobby Code...** -> **Join Clipboard** or **Enter IP or Lobby Code...**.
 
 ### Connectivity Options (direct IP)
 
@@ -73,11 +71,13 @@ The mod uses AppID 480 (*Spacewar*, Valve's public sample app), the usual way fo
 
 ### Controls
 
-| Key | Action |
+| Input | Action |
 | --- | --- |
-| `F8` | Toggle Co-op menu (Host / Join / Disconnect) |
-| `T` | Quick chat (press `Enter` to send, `Esc` to cancel) |
-| `G` | Drop a 3D clue ping at your gaze/position |
+| Title / Pause -> `Co-op` | Open native Co-op menu (D-pad/Stick, `A`/`B`, `LB`/`RB`) |
+| `R3` / `F` | Follow partner's Logbook page on command (opens Book if closed) |
+| `L3` / `G` | Drop a 3D clue ping at your gaze/position |
+| `T` | Quick chat on keyboard (`Enter` to send, `Esc` to cancel) |
+| `F9` | Toggle top-right corner status pill (also in Pause -> Co-op) |
 
 ## Verification Summary
 

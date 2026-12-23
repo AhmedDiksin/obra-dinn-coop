@@ -67,6 +67,7 @@ namespace ObraDinnCoop
             WorldSync.Initialize();
             BookSync.Initialize();
             MemorySync.Initialize();
+            CoopNativeMenu.Initialize();
             CoopOverlayUI.Initialize();
 
             GameObject runnerGo = new GameObject("ObraDinnCoopRunner");
@@ -199,6 +200,15 @@ namespace ObraDinnCoop
 
             try
             {
+                CoopNativeMenu.Tick();
+            }
+            catch (Exception ex)
+            {
+                LogError("CoopNativeMenu.Tick failed: " + ex);
+            }
+
+            try
+            {
                 CoopOverlayUI.Tick();
             }
             catch (Exception ex)
@@ -242,6 +252,14 @@ namespace ObraDinnCoop
             try
             {
                 CoopOverlayUI.Shutdown();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                CoopNativeMenu.Shutdown();
             }
             catch
             {

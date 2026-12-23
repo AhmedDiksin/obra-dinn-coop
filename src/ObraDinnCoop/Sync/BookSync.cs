@@ -22,24 +22,183 @@ namespace ObraDinnCoop.Sync
 
         private static bool _initialized;
 
-        // Optional Logbook page-follow toggle (OFF by default so players browse independently)
-        // plus strictly spoiler-free partner page indicator.
+        // Logbook page-follow state: independent browsing by default with on-command Follow
+        // (R3 on controller / F on keyboard) plus optional auto-follow toggle in Co-op menu.
         private static bool _followPartnerPage;
         private static string _lastSentPageId = string.Empty;
+        private static string _lastNavPageId = string.Empty;
         private static float _nextPagePollTime;
         private static string _partnerPageId = string.Empty;
+        private static string _partnerNavPageId = string.Empty;
         private static string _partnerPageLabel = string.Empty;
+        private static float _partnerPageChangedAt = -100f;
+        private static float _partnerBookOpenedAt = -100f;
+        private static bool _partnerBookOpen;
+
+        // Pending jump target when opening the book on command or waiting for page-turn anim to finish.
+        private static string _pendingGoToPageId = string.Empty;
+        private static float _pendingGoToDeadline;
+        private static bool _pendingGoToFromCommand;
+        private static bool _pendingGoToShowToast;
+        private static string _pendingGoToLabel = string.Empty;
 
         public static bool FollowPartnerPage { get { return _followPartnerPage; } }
+        public static bool PartnerBookOpen { get { return _partnerBookOpen && !string.IsNullOrEmpty(_partnerPageId); } }
+        public static string PartnerPageId { get { return _partnerPageId; } }
+        public static string PartnerNavPageId { get { return _partnerNavPageId; } }
         public static string PartnerPageLabel { get { return _partnerPageLabel; } }
+        public static float PartnerPageChangedAt { get { return _partnerPageChangedAt; } }
+        public static float PartnerBookOpenedAt { get { return _partnerBookOpenedAt; } }
 
         public static void SetFollowPartnerPage(bool follow)
         {
             _followPartnerPage = follow;
-            if (follow && !string.IsNullOrEmpty(_partnerPageId))
+            if (follow && PartnerBookOpen)
             {
-                TryGoToPageId(_partnerPageId);
+                string target = GetPartnerFollowTargetPageId();
+                if (!string.IsNullOrEmpty(target))
+                {
+                    QueueGoToPage(target, _partnerPageLabel, false, false);
+                }
             }
+            else if (!follow && !_pendingGoToFromCommand)
+            {
+                ClearPendingGoTo();
+            }
+        }
+
+        public static string GetPartnerFollowTargetPageId()
+        {
+            if (!_partnerBookOpen)
+            {
+                return string.Empty;
+            }
+            if (!string.IsNullOrEmpty(_partnerNavPageId))
+            {
+                return _partnerNavPageId;
+            }
+            return _partnerPageId ?? string.Empty;
+        }
+
+        public static bool IsLocalOnPartnerPage()
+        {
+            if (!PartnerBookOpen || !IsBookOpen())
+            {
+                return false;
+            }
+            string localId = GetCurrentLocalPageId();
+            if (string.IsNullOrEmpty(localId))
+            {
+                return false;
+            }
+            if (string.Equals(localId, _partnerPageId, StringComparison.Ordinal))
+            {
+                return true;
+            }
+            if (!string.IsNullOrEmpty(_partnerNavPageId) && string.Equals(localId, _partnerNavPageId, StringComparison.Ordinal))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        public static bool CanFollowPartnerBookNow()
+        {
+            if (!IsSyncActive() || !PartnerBookOpen || _inRevealNewPages || _revealBarrierActive)
+            {
+                return false;
+            }
+            string scene = GetActiveSceneName();
+            if (RemotePlayerPuppet.IsNonPlayScene(scene) && !string.Equals(scene, "Pause", StringComparison.Ordinal))
+            {
+                return false;
+            }
+            return !string.IsNullOrEmpty(GetPartnerFollowTargetPageId());
+        }
+
+        /// <summary>
+        /// Opens the local Logbook if closed and flips to the partner's current page on command.
+        /// Safely ignores unrevealed pages (without spoilers) and retries across boot/turn animations.
+        /// </summary>
+        public static bool FollowPartnerBookNow(bool fromPauseMenu)
+        {
+            if (!IsSyncActive() || !PartnerBookOpen)
+            {
+                return false;
+            }
+            if (_inRevealNewPages || _revealBarrierActive)
+            {
+                EmitToast("Wait for Logbook reveal to finish.");
+                return false;
+            }
+            string targetId = GetPartnerFollowTargetPageId();
+            if (string.IsNullOrEmpty(targetId))
+            {
+                return false;
+            }
+            string label = string.IsNullOrEmpty(_partnerPageLabel) ? "Logbook" : _partnerPageLabel;
+
+            if (fromPauseMenu && Game.instance != null && string.Equals(GetActiveSceneName(), "Pause", StringComparison.Ordinal))
+            {
+                try
+                {
+                    Game.instance.DebugActivatePlayScene();
+                }
+                catch
+                {
+                }
+            }
+
+            string scene = GetActiveSceneName();
+            if (RemotePlayerPuppet.IsNonPlayScene(scene) && !string.Equals(scene, "Pause", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            if (!IsBookOpen())
+            {
+                if (Game.instance == null)
+                {
+                    return false;
+                }
+                bool hasBook = false;
+                try { hasBook = SaveData.it != null && SaveData.it.HaveWatchAndBook(); } catch { hasBook = false; }
+                if (!hasBook)
+                {
+                    EmitToast("You don't have the Logbook yet.");
+                    return false;
+                }
+                try
+                {
+                    bool blackingOut = Monitor.blackingOut;
+                    if (blackingOut)
+                    {
+                        return false;
+                    }
+                    if (Game.instance.dialog != null && Game.instance.dialog.isPlayingFullscreen)
+                    {
+                        return false;
+                    }
+                    Game.instance.ShowBook();
+                }
+                catch (Exception ex)
+                {
+                    Plugin.LogWarning("FollowPartnerBookNow ShowBook error: " + ex.Message);
+                    return false;
+                }
+                QueueGoToPage(targetId, label, true, true);
+                return true;
+            }
+
+            if (IsLocalOnPartnerPage())
+            {
+                EmitToast("Already on partner's page (" + label + ").");
+                return true;
+            }
+
+            QueueGoToPage(targetId, label, true, true);
+            TryFlushPendingGoTo();
+            return true;
         }
 
         // Memory-to-book reveal snap & sync barrier state.
@@ -104,6 +263,7 @@ namespace ObraDinnCoop.Sync
 
             SessionManager.OnMessageReceived += HandleMessage;
             SessionManager.OnSnapshotApplied += HandleSnapshotApplied;
+            SessionManager.OnPeerConnected += HandlePeerConnected;
             SessionManager.OnPeerDisconnected += HandlePeerDisconnected;
 
             RegisterBridgeVerbs();
@@ -166,23 +326,101 @@ namespace ObraDinnCoop.Sync
 
             _completedRevealMoments.Clear();
             _deferredRemoteReveals.Clear();
-            _partnerPageId = string.Empty;
-            _partnerPageLabel = string.Empty;
+            ClearPartnerPageState();
             _lastSentPageId = string.Empty;
+            _lastNavPageId = string.Empty;
             _followPartnerPage = false;
+            ClearPendingGoTo();
             SessionManager.OnMessageReceived -= HandleMessage;
             SessionManager.OnSnapshotApplied -= HandleSnapshotApplied;
+            SessionManager.OnPeerConnected -= HandlePeerConnected;
             SessionManager.OnPeerDisconnected -= HandlePeerDisconnected;
             ResetRevealBarrier(true);
+        }
+
+        private static void HandlePeerConnected(string peerNick, byte peerId)
+        {
+            // Force immediate resend so partner learns if we already have the book open.
+            _lastSentPageId = "__FORCE_RESEND__";
+            _nextPagePollTime = 0f;
         }
 
         private static void HandlePeerDisconnected()
         {
             _completedRevealMoments.Clear();
-            _partnerPageId = string.Empty;
-            _partnerPageLabel = string.Empty;
+            ClearPartnerPageState();
             _lastSentPageId = string.Empty;
+            _lastNavPageId = string.Empty;
+            ClearPendingGoTo();
             ResetRevealBarrier(true);
+        }
+
+        private static void ClearPartnerPageState()
+        {
+            _partnerBookOpen = false;
+            _partnerPageId = string.Empty;
+            _partnerNavPageId = string.Empty;
+            _partnerPageLabel = string.Empty;
+            _partnerPageChangedAt = -100f;
+            _partnerBookOpenedAt = -100f;
+        }
+
+        private static void ClearPendingGoTo()
+        {
+            _pendingGoToPageId = string.Empty;
+            _pendingGoToDeadline = 0f;
+            _pendingGoToFromCommand = false;
+            _pendingGoToShowToast = false;
+            _pendingGoToLabel = string.Empty;
+        }
+
+        private static void QueueGoToPage(string pageId, string label, bool fromCommand, bool showToast)
+        {
+            if (string.IsNullOrEmpty(pageId))
+            {
+                return;
+            }
+            _pendingGoToPageId = pageId;
+            _pendingGoToLabel = label ?? string.Empty;
+            _pendingGoToFromCommand = fromCommand;
+            _pendingGoToShowToast = showToast;
+            _pendingGoToDeadline = Time.realtimeSinceStartup + 5.0f;
+        }
+
+        private static bool IsNavigableBookPage(BookSpec.PageSpec ps)
+        {
+            if (ps == null)
+            {
+                return false;
+            }
+            if (ps.isRollable)
+            {
+                return false;
+            }
+            if (ps.templateId == BookSpec.TemplateId.Desk || ps.templateId == BookSpec.TemplateId.Message || ps.templateId == BookSpec.TemplateId.Base)
+            {
+                return false;
+            }
+            return true;
+        }
+
+        private static string GetCurrentLocalPageId()
+        {
+            try
+            {
+                ResolveBookReflection();
+                Book active = Book.active;
+                if (active == null || !active.isActiveAndEnabled || _fiPageSpec == null)
+                {
+                    return string.Empty;
+                }
+                BookSpec.PageSpec ps = _fiPageSpec.GetValue(active) as BookSpec.PageSpec;
+                return ps != null ? (ps.id ?? string.Empty) : string.Empty;
+            }
+            catch
+            {
+                return string.Empty;
+            }
         }
 
         private static string FormatSpoilerFreePageLabel(BookSpec.PageSpec ps)
@@ -191,12 +429,39 @@ namespace ObraDinnCoop.Sync
             {
                 return string.Empty;
             }
-            string tid = ps.templateId.ToString();
-            if (string.Equals(tid, "Map", StringComparison.OrdinalIgnoreCase)) return "Ship Map";
-            if (string.Equals(tid, "Manifest", StringComparison.OrdinalIgnoreCase) || string.Equals(tid, "Crew", StringComparison.OrdinalIgnoreCase)) return "Roster";
-            if (string.Equals(tid, "Glossary", StringComparison.OrdinalIgnoreCase)) return "Glossary";
-            if (string.Equals(tid, "Cover", StringComparison.OrdinalIgnoreCase)) return "Cover";
-            if (ps.pageNumL > 0) return "p. " + ps.pageNumL;
+            switch (ps.templateId)
+            {
+                case BookSpec.TemplateId.Maps:
+                    return "Ship Map";
+                case BookSpec.TemplateId.Crew:
+                    return "Roster";
+                case BookSpec.TemplateId.Glossary:
+                    return "Glossary";
+                case BookSpec.TemplateId.Cover:
+                    return "Cover";
+                case BookSpec.TemplateId.Title:
+                    return "Title";
+                case BookSpec.TemplateId.Preface:
+                    return "Preface";
+                case BookSpec.TemplateId.Toc:
+                    return "Contents";
+                case BookSpec.TemplateId.Last:
+                    return "Back Pages";
+                case BookSpec.TemplateId.FolioChart:
+                    return "Chart";
+                case BookSpec.TemplateId.FolioDeck:
+                    return "Deck Plan";
+                case BookSpec.TemplateId.FolioSketch:
+                    return "Sketch";
+                case BookSpec.TemplateId.ScrollableManifest:
+                    return "Manifest";
+                case BookSpec.TemplateId.Screenplay:
+                    return "Dialogue";
+            }
+            if (ps.pageNumL > 0)
+            {
+                return "p. " + ps.pageNumL;
+            }
             return "Logbook";
         }
 
@@ -204,24 +469,38 @@ namespace ObraDinnCoop.Sync
         {
             if (!IsSyncActive())
             {
+                ClearPendingGoTo();
                 return;
             }
+
+            // Always try to flush a pending follow jump promptly every frame.
+            if (!string.IsNullOrEmpty(_pendingGoToPageId))
+            {
+                TryFlushPendingGoTo();
+            }
+
             float now = Time.realtimeSinceStartup;
             if (now < _nextPagePollTime)
             {
                 return;
             }
-            _nextPagePollTime = now + 0.25f;
+            _nextPagePollTime = now + 0.15f;
 
             ResolveBookReflection();
             Book active = null;
             try { active = Book.active; } catch { active = null; }
             if (active == null || !active.isActiveAndEnabled)
             {
-                if (!string.IsNullOrEmpty(_lastSentPageId))
+                if (!string.IsNullOrEmpty(_lastSentPageId) && _lastSentPageId != "__FORCE_RESEND__")
                 {
                     _lastSentPageId = string.Empty;
-                    SendBookPageUpdate(string.Empty, string.Empty, true);
+                    _lastNavPageId = string.Empty;
+                    SendBookPageUpdate(string.Empty, string.Empty, string.Empty);
+                }
+                else if (_lastSentPageId == "__FORCE_RESEND__")
+                {
+                    _lastSentPageId = string.Empty;
+                    _lastNavPageId = string.Empty;
                 }
                 return;
             }
@@ -232,10 +511,21 @@ namespace ObraDinnCoop.Sync
                 {
                     return;
                 }
+                if (IsNavigableBookPage(ps))
+                {
+                    _lastNavPageId = ps.id;
+                }
                 if (!string.Equals(ps.id, _lastSentPageId, StringComparison.Ordinal))
                 {
+                    // If the user navigated manually away while an auto-follow retry was pending, don't override them.
+                    if (!string.IsNullOrEmpty(_pendingGoToPageId) && !_pendingGoToFromCommand &&
+                        !string.Equals(ps.id, _pendingGoToPageId, StringComparison.Ordinal))
+                    {
+                        ClearPendingGoTo();
+                    }
                     _lastSentPageId = ps.id;
-                    SendBookPageUpdate(ps.id, FormatSpoilerFreePageLabel(ps), false);
+                    string navToSend = !string.IsNullOrEmpty(_lastNavPageId) ? _lastNavPageId : (IsNavigableBookPage(ps) ? ps.id : string.Empty);
+                    SendBookPageUpdate(ps.id, FormatSpoilerFreePageLabel(ps), navToSend);
                 }
             }
             catch
@@ -243,7 +533,7 @@ namespace ObraDinnCoop.Sync
             }
         }
 
-        private static void SendBookPageUpdate(string pageId, string label, bool reliable)
+        private static void SendBookPageUpdate(string pageId, string label, string navPageId)
         {
             if (!IsSyncActive())
             {
@@ -253,40 +543,83 @@ namespace ObraDinnCoop.Sync
             {
                 bw.Write(pageId ?? string.Empty);
                 bw.Write(label ?? string.Empty);
+                bw.Write(navPageId ?? string.Empty);
             });
-            if (reliable)
-            {
-                SessionManager.SendReliable(MsgType.BookPageUpdate, payload);
-            }
-            else
-            {
-                SessionManager.SendUnreliable(MsgType.BookPageUpdate, payload);
-            }
+            SessionManager.SendReliable(MsgType.BookPageUpdate, payload);
         }
 
         private static void HandleBookPageUpdate(BinaryReader br)
         {
             string pageId = br.ReadString();
             string label = br.ReadString();
-            _partnerPageId = pageId ?? string.Empty;
-            _partnerPageLabel = label ?? string.Empty;
-            if (_followPartnerPage && !string.IsNullOrEmpty(_partnerPageId))
+            string navPageId = string.Empty;
+            if (br.BaseStream.Position < br.BaseStream.Length)
             {
-                TryGoToPageId(_partnerPageId);
+                navPageId = br.ReadString();
+            }
+
+            bool wasOpen = _partnerBookOpen && !string.IsNullOrEmpty(_partnerPageId);
+            string prevPageId = _partnerPageId;
+
+            if (string.IsNullOrEmpty(pageId))
+            {
+                ClearPartnerPageState();
+                if (!_pendingGoToFromCommand)
+                {
+                    ClearPendingGoTo();
+                }
+                return;
+            }
+
+            float now = Time.realtimeSinceStartup;
+            _partnerBookOpen = true;
+            _partnerPageId = pageId;
+            _partnerNavPageId = !string.IsNullOrEmpty(navPageId) ? navPageId : pageId;
+            _partnerPageLabel = string.IsNullOrEmpty(label) ? "Logbook" : label;
+
+            if (!wasOpen)
+            {
+                _partnerBookOpenedAt = now;
+                _partnerPageChangedAt = now;
+            }
+            else if (!string.Equals(prevPageId, pageId, StringComparison.Ordinal))
+            {
+                _partnerPageChangedAt = now;
+            }
+
+            if (_followPartnerPage)
+            {
+                string target = GetPartnerFollowTargetPageId();
+                if (!string.IsNullOrEmpty(target))
+                {
+                    QueueGoToPage(target, _partnerPageLabel, false, false);
+                    TryFlushPendingGoTo();
+                }
             }
         }
 
-        private static void TryGoToPageId(string pageId)
+        private static void TryFlushPendingGoTo()
         {
-            if (string.IsNullOrEmpty(pageId) || _inRevealNewPages || _revealBarrierActive)
+            if (string.IsNullOrEmpty(_pendingGoToPageId))
             {
                 return;
             }
+            float now = Time.realtimeSinceStartup;
+            if (now >= _pendingGoToDeadline)
+            {
+                ClearPendingGoTo();
+                return;
+            }
+            if (_inRevealNewPages || _revealBarrierActive)
+            {
+                return;
+            }
+
             try
             {
                 ResolveBookReflection();
                 Book active = Book.active;
-                if (active == null || !active.isActiveAndEnabled || active.inAnim || _fiBookSpec == null)
+                if (active == null || !active.isActiveAndEnabled || active.inAnim || active.inTutorial || _fiBookSpec == null)
                 {
                     return;
                 }
@@ -295,20 +628,62 @@ namespace ObraDinnCoop.Sync
                 {
                     return;
                 }
-                BookSpec.PageSpec ps = spec.FindPage(pageId);
-                if (ps != null)
+                string targetId = _pendingGoToPageId;
+                string label = _pendingGoToLabel;
+                bool showToast = _pendingGoToShowToast;
+                BookSpec.PageSpec ps = spec.FindPage(targetId);
+                if (ps == null || !IsNavigableBookPage(ps))
                 {
-                    BookSpec.PageSpec cur = _fiPageSpec != null ? (_fiPageSpec.GetValue(active) as BookSpec.PageSpec) : null;
-                    if (cur != ps)
+                    // Fallback to partner's last navigable page if target wasn't directly navigable.
+                    if (!string.IsNullOrEmpty(_partnerNavPageId) && !string.Equals(_partnerNavPageId, targetId, StringComparison.Ordinal))
                     {
-                        // Pre-update _lastSentPageId so mutual FOLLOW BOOK does not echo back.
-                        _lastSentPageId = ps.id;
-                        active.GoToPage(ps, 0.25f, false, null);
+                        ps = spec.FindPage(_partnerNavPageId);
                     }
                 }
+                if (ps == null || !IsNavigableBookPage(ps))
+                {
+                    ClearPendingGoTo();
+                    return;
+                }
+
+                // Never jump into or spoil an unrevealed death/disappearance page.
+                if ((ps.isDeath || ps.isDisappearance) && !ps.revealed)
+                {
+                    ClearPendingGoTo();
+                    if (showToast)
+                    {
+                        EmitToast("Partner is on an unrevealed page.");
+                    }
+                    return;
+                }
+
+                ClearPendingGoTo();
+                BookSpec.PageSpec cur = _fiPageSpec != null ? (_fiPageSpec.GetValue(active) as BookSpec.PageSpec) : null;
+                if (cur != ps)
+                {
+                    // Pre-update _lastSentPageId so mutual auto-follow does not echo back.
+                    _lastSentPageId = ps.id;
+                    if (IsNavigableBookPage(ps))
+                    {
+                        _lastNavPageId = ps.id;
+                    }
+                    active.GoToPage(ps, 0.25f, false, null);
+                    if (showToast)
+                    {
+                        string displayLabel = !string.IsNullOrEmpty(label) ? label : FormatSpoilerFreePageLabel(ps);
+                        EmitToast("Jumped to partner's page (" + displayLabel + ").");
+                    }
+                }
+                else if (showToast)
+                {
+                    string displayLabel = !string.IsNullOrEmpty(label) ? label : FormatSpoilerFreePageLabel(ps);
+                    EmitToast("On partner's page (" + displayLabel + ").");
+                }
             }
-            catch
+            catch (Exception ex)
             {
+                Plugin.LogWarning("BookSync TryFlushPendingGoTo error: " + ex.Message);
+                ClearPendingGoTo();
             }
         }
 
@@ -1697,6 +2072,14 @@ namespace ObraDinnCoop.Sync
                 res["inAnim"] = inAnim;
                 res["topPopup"] = topPopup;
                 res["bookmark"] = bookmark;
+                res["partnerBookOpen"] = PartnerBookOpen;
+                res["partnerPageId"] = _partnerPageId;
+                res["partnerNavPageId"] = _partnerNavPageId;
+                res["partnerPageLabel"] = _partnerPageLabel;
+                res["followPartnerPage"] = _followPartnerPage;
+                bool haveBook = false;
+                try { haveBook = SaveData.it != null && SaveData.it.HaveWatchAndBook(); } catch { }
+                res["haveWatchAndBook"] = haveBook;
                 res["bookVisitedLastPage"] = SaveData.it != null && SaveData.it.generalRo != null && SaveData.it.generalRo.bookVisitedLastPage;
                 res["solvedCount"] = solvedCount;
                 res["zoneUnsolvedCount"] = zoneUnsolvedCount;
@@ -1843,6 +2226,28 @@ namespace ObraDinnCoop.Sync
                 }
                 Dictionary<string, object> res = new Dictionary<string, object>();
                 res["bookmark"] = crewId ?? string.Empty;
+                return res;
+            });
+
+            CoopBridgeServer.Register("book.followPartner", delegate(Dictionary<string, object> p)
+            {
+                bool ok = FollowPartnerBookNow(false);
+                Dictionary<string, object> res = new Dictionary<string, object>();
+                res["triggered"] = ok;
+                res["partnerBookOpen"] = PartnerBookOpen;
+                res["partnerPageId"] = _partnerPageId;
+                res["partnerNavPageId"] = _partnerNavPageId;
+                res["partnerPageLabel"] = _partnerPageLabel;
+                res["pendingGoToPageId"] = _pendingGoToPageId;
+                return res;
+            });
+
+            CoopBridgeServer.Register("book.setFollowMode", delegate(Dictionary<string, object> p)
+            {
+                bool enabled = global::ObraDinnCoop.Bridge.SimpleJson.GetBool(p, "enabled", false);
+                SetFollowPartnerPage(enabled);
+                Dictionary<string, object> res = new Dictionary<string, object>();
+                res["followPartnerPage"] = _followPartnerPage;
                 return res;
             });
         }

@@ -9,14 +9,17 @@ using UnityEngine.SceneManagement;
 namespace ObraDinnCoop.UI
 {
     /// <summary>
-    /// Monochrome IMGUI overlay styled to match Obra Dinn's 1-bit palette.
-    /// F8 toggles Co-op Panel; T quick-opens chat focus when connected.
-    /// All toast fades run strictly on Time.realtimeSinceStartup.
+    /// Minimalist 1-bit monochrome HUD overlay matching Obra Dinn's palette.
+    /// No external floating menu window: Co-op hosting/joining/settings live natively
+    /// inside the Title and Pause menus (CoopNativeMenu).
+    /// Controls: R3/F follows partner's Logbook page on command, L3/G drops a clue ping,
+    /// T opens quick chat on keyboard, F9 toggles the top-right status pill.
     /// </summary>
     public static class CoopOverlayUI
     {
         private const float ToastDurationSeconds = 5.0f;
         private const float ToastFadeSeconds = 1.0f;
+        private const float BookPromptHighlightSeconds = 6.0f;
         private const int MaxVisibleToasts = 5;
 
         private sealed class ToastEntry
@@ -33,60 +36,33 @@ namespace ObraDinnCoop.UI
         }
 
         private static bool _initialized;
-        private static bool _panelOpen;
         private static bool _chatOpen;
         private static bool _showHudPill = true;
         private static bool _focusChatNextGui;
         private static bool _ignoreNextOpeningChar;
         private static string _syntheticFocusedField = string.Empty;
-        private static string _pendingFocusControl = string.Empty;
 
-        // Live IMGUI rects updated every OnGUI pass for exact pixel hit-testing.
-        private static Rect _rectPanel;
-        private static Rect _rectNickField;
-        private static Rect _rectHostPortField;
-        private static Rect _rectHostBtn;
-        private static Rect _rectJoinIpField;
-        private static Rect _rectJoinPortField;
-        private static Rect _rectJoinBtn;
-        private static Rect _rectDisconnectBtn;
-        private static Rect _rectResyncBtn;
-        private static Rect _rectHudToggleBtn;
-        private static Rect _rectFollowBookBtn;
-        private static Rect _rectPanelChatField;
-        private static Rect _rectPanelSendBtn;
         private static Rect _rectQuickChatBar;
         private static Rect _rectQuickChatField;
         private static Rect _rectQuickChatSendBtn;
+        private static Rect _rectTextPromptBox;
+        private static Rect _rectTextPromptField;
+        private static Rect _rectTextPromptOkBtn;
+        private static Rect _rectTextPromptCancelBtn;
         private static Rect _lastHudStatusRect;
-
-        private struct SteamButtonHit
-        {
-            public Rect Area;
-            public Action Action;
-        }
-
-        // Steam buttons drawn this pass, so synthetic clicks can reach a list of varying length.
-        private static readonly List<SteamButtonHit> _steamButtons = new List<SteamButtonHit>();
-        private static Vector2 _friendsScroll = Vector2.zero;
 
         private static readonly object _synthLock = new object();
         private static readonly Queue<SyntheticClick> _pendingClicks = new Queue<SyntheticClick>();
         private static readonly Queue<string> _pendingTypeText = new Queue<string>();
         private static readonly Queue<KeyCode> _pendingSynthKeys = new Queue<KeyCode>();
 
-        private static string _hostPortText = "27777";
-        private static string _joinIpText = "127.0.0.1";
-        private static string _joinPortText = "27777";
-        private static string _nickText = CoopConfig.DefaultNick;
         private static string _chatDraft = string.Empty;
-        private static Vector2 _chatScroll = Vector2.zero;
-
         private static readonly List<ToastEntry> _toasts = new List<ToastEntry>();
 
-        // Cached monochrome 1-bit palette swatches and styles
+        // Cached monochrome 1-bit palette swatches and styles.
         private static readonly Color ColBg = new Color(0.07f, 0.07f, 0.06f, 0.94f);
         private static readonly Color ColPillBg = new Color(0.07f, 0.07f, 0.06f, 0.86f);
+        private static readonly Color ColHighlightBg = new Color(0.14f, 0.14f, 0.11f, 0.96f);
         private static readonly Color ColCream = new Color(0.92f, 0.91f, 0.84f, 1.0f);
         private static readonly Color ColMuted = new Color(0.66f, 0.65f, 0.58f, 1.0f);
         private static readonly Color ColInputBg = new Color(0.14f, 0.14f, 0.12f, 1.0f);
@@ -95,12 +71,12 @@ namespace ObraDinnCoop.UI
 
         private static Texture2D _texBg;
         private static Texture2D _texPillBg;
+        private static Texture2D _texHighlightBg;
         private static Texture2D _texCream;
         private static Texture2D _texInputBg;
         private static Texture2D _texBtnBg;
         private static Texture2D _texBtnHover;
 
-        private static GUIStyle _stylePanel;
         private static GUIStyle _styleLabel;
         private static GUIStyle _styleLabelBold;
         private static GUIStyle _styleLabelMuted;
@@ -111,9 +87,16 @@ namespace ObraDinnCoop.UI
         private static GUIStyle _styleToast;
         private static bool _stylesBuilt;
 
+        public static bool ShowHudPill { get { return _showHudPill; } }
+
+        public static void SetShowHudPill(bool show)
+        {
+            _showHudPill = show;
+        }
+
         public static bool IsCapturingInput
         {
-            get { return _panelOpen || _chatOpen; }
+            get { return _chatOpen || CoopNativeMenu.IsTextPromptOpen; }
         }
 
         public static void QueueSyntheticClick(float guiX, float guiY, int button)
@@ -173,7 +156,6 @@ namespace ObraDinnCoop.UI
                 return;
             }
             _initialized = true;
-            _nickText = string.IsNullOrEmpty(CoopConfig.Nick) ? CoopConfig.DefaultNick : CoopConfig.Nick;
 
             SessionManager.OnPeerConnected += HandlePeerConnected;
             SessionManager.OnPeerDisconnected += HandlePeerDisconnected;
@@ -182,7 +164,6 @@ namespace ObraDinnCoop.UI
             WorldSync.OnToast += AddToast;
             BookSync.OnToast += AddToast;
             MemorySync.OnToast += AddToast;
-            SteamService.OnReady += HandleSteamReady;
             SteamService.OnInviteReceived += HandleSteamInvite;
             SteamService.OnLobbyHosted += HandleSteamHosted;
             SteamService.OnLobbyFailed += AddToast;
@@ -203,15 +184,12 @@ namespace ObraDinnCoop.UI
             WorldSync.OnToast -= AddToast;
             BookSync.OnToast -= AddToast;
             MemorySync.OnToast -= AddToast;
-            SteamService.OnReady -= HandleSteamReady;
             SteamService.OnInviteReceived -= HandleSteamInvite;
             SteamService.OnLobbyHosted -= HandleSteamHosted;
             SteamService.OnLobbyFailed -= AddToast;
 
-            _panelOpen = false;
             _chatOpen = false;
             _syntheticFocusedField = string.Empty;
-            _pendingFocusControl = string.Empty;
             ClearSyntheticActions();
             FocusAndInput.UnlockCursor = false;
             FocusAndInput.SuppressGameInput = false;
@@ -250,23 +228,13 @@ namespace ObraDinnCoop.UI
                 return;
             }
 
-            // Toggle main Co-op panel on F8 (physical or synthetic bridge keypress).
+            // F8 no longer opens an external floating menu; open the native Title/Pause Co-op menu when available.
             if (Input.GetKeyDown(KeyCode.F8) || FocusAndInput.ConsumeSyntheticKeyDown(KeyCode.F8))
             {
-                _panelOpen = !_panelOpen;
-                if (_panelOpen)
+                if (!CoopNativeMenu.TryOpenActiveContext())
                 {
-                    _nickText = string.IsNullOrEmpty(CoopConfig.Nick) ? CoopConfig.DefaultNick : CoopConfig.Nick;
-                    _syntheticFocusedField = "panelChat";
-                    _pendingFocusControl = "ObraDinnCoop_PanelChat";
+                    AddToast("Open Pause Menu (Esc / Start) -> Co-op.");
                 }
-                else
-                {
-                    _chatOpen = false;
-                    _syntheticFocusedField = string.Empty;
-                    FocusAndInput.BlockGameInputForOneFrame();
-                }
-                FocusAndInput.UnlockCursor = _panelOpen || _chatOpen;
             }
 
             // Toggle top-right CO-OP status pill with F9.
@@ -275,9 +243,23 @@ namespace ObraDinnCoop.UI
                 _showHudPill = !_showHudPill;
             }
 
-            // Quick-open chat input with T when connected and not already typing.
+            // One-button Follow Partner's Book command (R3 on controller / F on keyboard).
+            // Works both while exploring (opens Book & flips to partner's page) and inside the Book.
+            if (!IsCapturingInput && !CoopNativeMenu.IsOpen && BookSync.CanFollowPartnerBookNow())
+            {
+                if (FocusAndInput.ConsumeFollowBookPressed())
+                {
+                    string scene = GetActiveSceneName();
+                    if (!string.Equals(scene, "Pause", StringComparison.Ordinal))
+                    {
+                        BookSync.FollowPartnerBookNow(false);
+                    }
+                }
+            }
+
+            // Quick-open chat input with T when connected and not already typing (keyboard).
             if ((Input.GetKeyDown(KeyCode.T) || FocusAndInput.ConsumeSyntheticKeyDown(KeyCode.T)) &&
-                SessionManager.IsConnected && !IsCapturingInput)
+                SessionManager.IsConnected && !IsCapturingInput && !CoopNativeMenu.IsOpen)
             {
                 _chatOpen = true;
                 _focusChatNextGui = true;
@@ -286,9 +268,10 @@ namespace ObraDinnCoop.UI
                 FocusAndInput.UnlockCursor = true;
             }
 
-            // Keep UnlockCursor and input suppression synchronized with overlay state.
-            FocusAndInput.UnlockCursor = _panelOpen || _chatOpen;
-            FocusAndInput.SuppressGameInput = IsCapturingInput;
+            // Keep UnlockCursor and input suppression synchronized with active text input.
+            bool textCapturing = IsCapturingInput;
+            FocusAndInput.UnlockCursor = textCapturing;
+            FocusAndInput.SuppressGameInput = textCapturing;
 
             // Prune expired toasts using unscaled real time.
             float now = Time.realtimeSinceStartup;
@@ -310,9 +293,13 @@ namespace ObraDinnCoop.UI
 
             EnsureStyles();
 
+            string scene = GetActiveSceneName();
             bool bookOpen = IsBookOpen();
+            bool pauseOpen = IsPauseMenuOpen();
+            bool inNonPlay = RemotePlayerPuppet.IsNonPlayScene(scene) || pauseOpen;
+
             string statusText = null;
-            if (SessionManager.IsConnected && _showHudPill)
+            if (SessionManager.IsConnected && _showHudPill && !CoopNativeMenu.IsOpen && !pauseOpen)
             {
                 _lastHudStatusRect = ComputeStatusPillRect(out statusText);
             }
@@ -321,27 +308,20 @@ namespace ObraDinnCoop.UI
                 _lastHudStatusRect = new Rect(0f, 0f, 0f, 0f);
             }
 
-            // World-to-screen partner & ping labels (hidden inside the logbook overlay).
-            if (!bookOpen && !RemotePlayerPuppet.IsNonPlayScene(GetActiveSceneName()))
+            // World-to-screen partner & ping labels (hidden inside the logbook overlay and menus).
+            if (!bookOpen && !inNonPlay && !CoopNativeMenu.IsOpen)
             {
                 DrawWorldLabels();
             }
 
-            // Optional lightweight spoiler-free badge showing which page partner has open.
-            if (bookOpen && SessionManager.IsConnected && !string.IsNullOrEmpty(BookSync.PartnerPageLabel))
+            // Spoiler-free partner Logbook notification & on-command Follow prompt pill (bottom-right).
+            if (SessionManager.IsConnected && BookSync.PartnerBookOpen && !CoopNativeMenu.IsOpen && !pauseOpen && (bookOpen || !inNonPlay))
             {
-                string followTag = BookSync.FollowPartnerPage ? " [FOLLOW]" : string.Empty;
-                string badge = "Partner: " + BookSync.PartnerPageLabel + followTag;
-                Vector2 bsz = _stylePill.CalcSize(new GUIContent(badge));
-                float bw = bsz.x + 16f;
-                float bh = 22f;
-                Rect br = new Rect(Screen.width - bw - 12f, Screen.height - bh - 12f, bw, bh);
-                DrawBorderedBox(br, _texPillBg, _texCream, 1f);
-                GUI.Label(br, badge, _stylePill);
+                DrawPartnerBookNotification(bookOpen);
             }
 
-            // Always-light corner status pill when connected (toggleable via F9 or F8 panel).
-            if (SessionManager.IsConnected && _showHudPill)
+            // Always-light corner status pill when connected (toggleable via F9 or native Co-op menu).
+            if (SessionManager.IsConnected && _showHudPill && !CoopNativeMenu.IsOpen && !pauseOpen)
             {
                 DrawStatusPill(_lastHudStatusRect, statusText);
             }
@@ -349,19 +329,19 @@ namespace ObraDinnCoop.UI
             // Fading bottom-left toast stack.
             DrawToasts();
 
-            // Quick chat bar when opened via T without full panel.
-            if (_chatOpen && !_panelOpen)
+            // Quick chat bar when opened via T.
+            if (_chatOpen)
             {
                 DrawQuickChatBar();
             }
 
-            // Full F8 Co-op Panel.
-            if (_panelOpen)
+            // Minimal single-line IP/lobby code prompt (only when chosen inside native Direct Connect menu).
+            if (CoopNativeMenu.IsTextPromptOpen)
             {
-                DrawCoopPanel();
+                DrawDirectIpTextPrompt();
             }
 
-            // Process queued synthetic overlay actions once per frame on Repaint using live IMGUI rects.
+            // Process queued synthetic overlay actions once per frame on Repaint.
             if (CoopConfig.BridgePort > 0 && Event.current != null && Event.current.type == EventType.Repaint)
             {
                 ProcessSyntheticOverlayActions();
@@ -374,7 +354,7 @@ namespace ObraDinnCoop.UI
             }
         }
 
-        private static string FormatSceneDisplay(string scene)
+        public static string FormatSceneDisplay(string scene)
         {
             if (string.IsNullOrEmpty(scene))
             {
@@ -389,6 +369,47 @@ namespace ObraDinnCoop.UI
                 return "In Memory";
             }
             return "In Game";
+        }
+
+        private static void DrawPartnerBookNotification(bool localBookOpen)
+        {
+            string label = string.IsNullOrEmpty(BookSync.PartnerPageLabel) ? "Logbook" : BookSync.PartnerPageLabel;
+            string peerNick = string.IsNullOrEmpty(SessionManager.PeerNick) ? "Partner" : SessionManager.PeerNick;
+            string promptKey = FocusAndInput.GetFollowBookPromptKey();
+            float now = Time.realtimeSinceStartup;
+            bool recentlyChanged = (now - BookSync.PartnerPageChangedAt) < BookPromptHighlightSeconds
+                || (now - BookSync.PartnerBookOpenedAt) < BookPromptHighlightSeconds;
+
+            string text;
+            bool highlighted = false;
+
+            if (BookSync.FollowPartnerPage)
+            {
+                text = "Partner: " + label + " [AUTO]";
+            }
+            else if (localBookOpen && BookSync.IsLocalOnPartnerPage())
+            {
+                text = "Partner: " + label + " (here)";
+            }
+            else if (!localBookOpen && recentlyChanged)
+            {
+                text = string.Format("{0} in Logbook ({1})  [{2}] Follow", peerNick, label, promptKey);
+                highlighted = true;
+            }
+            else
+            {
+                text = string.Format("Partner: {0}  [{1}] Follow", label, promptKey);
+                highlighted = recentlyChanged;
+            }
+
+            GUIContent gc = new GUIContent(text);
+            Vector2 sz = _stylePill.CalcSize(gc);
+            float w = Mathf.Min(sz.x + 20f, Screen.width * 0.65f);
+            float h = highlighted ? 28f : 24f;
+            Rect r = new Rect(Screen.width - w - 12f, Screen.height - h - 12f, w, h);
+
+            DrawBorderedBox(r, highlighted ? _texHighlightBg : _texPillBg, _texCream, highlighted ? 2f : 1f);
+            GUI.Label(r, gc, _stylePill);
         }
 
         private static Rect ComputeStatusPillRect(out string text)
@@ -454,9 +475,6 @@ namespace ObraDinnCoop.UI
 
         private static void DrawProjectedTag(Camera cam, Vector3 worldPos, string text, bool avoidOverlap)
         {
-            // Use WorldToViewportPoint (normalized 0..1) scaled to Screen.width/height so
-            // labels stay locked to world positions even when Obra Dinn's 1-bit camera renders
-            // at an internal resolution different from the display window (e.g. 960x540 -> 1920x1080).
             Vector3 vp = cam.WorldToViewportPoint(worldPos);
             if (vp.z <= 0.1f || vp.z > 49f)
             {
@@ -516,7 +534,6 @@ namespace ObraDinnCoop.UI
                 return;
             }
 
-            // Off-screen or behind-camera directional indicator.
             float cx = Screen.width * 0.5f;
             float cy = Screen.height * 0.5f;
             float dx = sp.x - cx;
@@ -609,7 +626,7 @@ namespace ObraDinnCoop.UI
                 float w = Mathf.Min(Mathf.Max(180f, sz.x + 18f), Screen.width * 0.55f);
                 float h = 24f;
                 float y = Screen.height - 16f - h - visibleIndex * (h + 6f);
-                if (_chatOpen && !_panelOpen)
+                if (_chatOpen)
                 {
                     y -= 42f;
                 }
@@ -645,7 +662,7 @@ namespace ObraDinnCoop.UI
                 {
                     _chatOpen = false;
                     _syntheticFocusedField = string.Empty;
-                    FocusAndInput.UnlockCursor = _panelOpen;
+                    FocusAndInput.UnlockCursor = false;
                     FocusAndInput.BlockGameInputForOneFrame();
                     ev.Use();
                     return;
@@ -680,454 +697,71 @@ namespace ObraDinnCoop.UI
             _rectQuickChatSendBtn = new Rect(r.x + w - 62f, r.y + 6f, 54f, 22f);
             if (GUI.Button(_rectQuickChatSendBtn, "SEND", _styleButton) || submit)
             {
-                DoSendChat(true);
+                DoSendChat();
             }
         }
 
-        private static void DrawCoopPanel()
+        private static void DrawDirectIpTextPrompt()
         {
-            float panelX = Screen.height <= 480 ? 12f : 16f;
-            float panelY = Screen.height <= 480 ? 10f : 16f;
-            float w = Mathf.Min(360f, Screen.width - panelX * 2f);
-            float h = Mathf.Min(SteamService.State == SteamState.Off ? 480f : 540f, Screen.height - panelY * 2f);
-            Rect r = new Rect(panelX, panelY, w, h);
-            _rectPanel = r;
-            DrawBorderedBox(r, _texBg, _texCream, 1f);
+            float w = Mathf.Min(360f, Screen.width - 32f);
+            float h = 92f;
+            Rect r = new Rect((Screen.width - w) * 0.5f, (Screen.height - h) * 0.5f, w, h);
+            _rectTextPromptBox = r;
+            DrawBorderedBox(r, _texBg, _texCream, 2f);
 
             Event ev = Event.current;
+            bool submit = false;
             if (ev != null && ev.type == EventType.KeyDown)
             {
-                if (ev.keyCode == KeyCode.Escape)
+                if (ev.keyCode == KeyCode.Return || ev.keyCode == KeyCode.KeypadEnter)
                 {
-                    _panelOpen = false;
-                    _chatOpen = false;
-                    _syntheticFocusedField = string.Empty;
-                    FocusAndInput.UnlockCursor = false;
-                    FocusAndInput.BlockGameInputForOneFrame();
+                    submit = true;
+                    ev.Use();
+                }
+                else if (ev.keyCode == KeyCode.Escape)
+                {
+                    CoopNativeMenu.CloseTextPrompt();
                     ev.Use();
                     return;
                 }
-                if (ev.keyCode == KeyCode.Tab)
-                {
-                    ev.Use();
-                }
             }
 
-            if (!string.IsNullOrEmpty(_pendingFocusControl))
+            GUI.Label(new Rect(r.x + 12f, r.y + 10f, w - 24f, 20f), "ENTER IP:PORT OR LOBBY CODE", _styleLabelBold);
+            _rectTextPromptField = new Rect(r.x + 12f, r.y + 34f, w - 24f, 24f);
+            GUI.SetNextControlName("ObraDinnCoop_DirectPrompt");
+            CoopNativeMenu.TextPromptValue = GUI.TextField(_rectTextPromptField, CoopNativeMenu.TextPromptValue, 64, _styleField);
+
+            if (CoopNativeMenu.ConsumeFocusTextPromptNextGui())
             {
-                string target = _pendingFocusControl;
-                _pendingFocusControl = string.Empty;
-                GUI.FocusControl(target);
+                GUI.FocusControl("ObraDinnCoop_DirectPrompt");
+                _syntheticFocusedField = "directPrompt";
             }
 
-            float x = r.x + 12f;
-            float innerW = w - 24f;
-            float y = r.y + 10f;
-
-            // Header
-            GUI.Label(new Rect(x, y, 200f, 22f), "OBRA DINN CO-OP", _styleLabelBold);
-            string stateStr = SessionManager.State.ToString().ToUpper();
-            GUI.Label(new Rect(x + 190f, y, innerW - 190f, 22f), stateStr, _styleLabelMuted);
-            y += 22f;
-            DrawHLine(x, y, innerW);
-            y += 8f;
-
-            // Nickname row
-            GUI.Label(new Rect(x, y + 2f, 76f, 20f), "NICK:", _styleLabel);
-            _rectNickField = new Rect(x + 78f, y, innerW - 78f, 22f);
-            GUI.SetNextControlName("ObraDinnCoop_Nick");
-            string newNick = GUI.TextField(_rectNickField, _nickText, 24, _styleField);
-            if (newNick != _nickText)
+            float btnW = (w - 32f) * 0.5f;
+            _rectTextPromptOkBtn = new Rect(r.x + 12f, r.y + 62f, btnW, 22f);
+            _rectTextPromptCancelBtn = new Rect(r.x + 20f + btnW, r.y + 62f, btnW, 22f);
+            if (GUI.Button(_rectTextPromptOkBtn, "JOIN", _styleButton) || submit)
             {
-                _nickText = newNick;
-                CoopConfig.SetNick(_nickText);
+                CoopNativeMenu.SubmitTextPrompt();
             }
-            y += 28f;
-
-            if (SteamService.State != SteamState.Off)
+            else if (GUI.Button(_rectTextPromptCancelBtn, "CANCEL", _styleButton))
             {
-                y = DrawSteamRows(x, y, innerW);
-            }
-
-            // Host row
-            GUI.Label(new Rect(x, y + 2f, 76f, 20f), "HOST PORT:", _styleLabel);
-            _rectHostPortField = new Rect(x + 78f, y, 82f, 22f);
-            GUI.SetNextControlName("ObraDinnCoop_HostPort");
-            _hostPortText = GUI.TextField(_rectHostPortField, _hostPortText, 5, _styleField);
-            _rectHostBtn = new Rect(x + 168f, y, innerW - 168f, 22f);
-            if (GUI.Button(_rectHostBtn, "HOST", _styleButton))
-            {
-                DoHost();
-            }
-            y += 28f;
-
-            // Join row
-            GUI.Label(new Rect(x, y + 2f, 76f, 20f), "JOIN IP:", _styleLabel);
-            _rectJoinIpField = new Rect(x + 78f, y, 110f, 22f);
-            GUI.SetNextControlName("ObraDinnCoop_JoinIp");
-            _joinIpText = GUI.TextField(_rectJoinIpField, _joinIpText, 64, _styleField);
-            _rectJoinPortField = new Rect(x + 192f, y, 56f, 22f);
-            GUI.SetNextControlName("ObraDinnCoop_JoinPort");
-            _joinPortText = GUI.TextField(_rectJoinPortField, _joinPortText, 5, _styleField);
-            _rectJoinBtn = new Rect(x + 252f, y, innerW - 252f, 22f);
-            if (GUI.Button(_rectJoinBtn, "JOIN", _styleButton))
-            {
-                DoJoin();
-            }
-            y += 28f;
-
-            // Disconnect / Resync buttons
-            float halfW = (innerW - 8f) * 0.5f;
-            _rectDisconnectBtn = new Rect(x, y, halfW, 22f);
-            if (GUI.Button(_rectDisconnectBtn, "DISCONNECT", _styleButton))
-            {
-                DoDisconnect();
-            }
-            _rectResyncBtn = new Rect(x + halfW + 8f, y, halfW, 22f);
-            if (GUI.Button(_rectResyncBtn, "RESYNC", _styleButton))
-            {
-                DoResync();
-            }
-            y += 26f;
-
-            // QoL toggles: top-right HUD pill visibility & optional Logbook page follow
-            _rectHudToggleBtn = new Rect(x, y, halfW, 22f);
-            if (GUI.Button(_rectHudToggleBtn, _showHudPill ? "HUD: ON (F9)" : "HUD: OFF (F9)", _styleButton))
-            {
-                _showHudPill = !_showHudPill;
-            }
-            _rectFollowBookBtn = new Rect(x + halfW + 8f, y, halfW, 22f);
-            if (GUI.Button(_rectFollowBookBtn, BookSync.FollowPartnerPage ? "FOLLOW BOOK: ON" : "FOLLOW BOOK: OFF", _styleButton))
-            {
-                BookSync.SetFollowPartnerPage(!BookSync.FollowPartnerPage);
-                AddToast(BookSync.FollowPartnerPage ? "Following partner's Logbook page." : "Independent Logbook browsing.");
-            }
-            y += 28f;
-
-            DrawHLine(x, y, innerW);
-            y += 6f;
-
-            // Status / Partner telemetry
-            string err = SessionManager.LastError;
-            if (!string.IsNullOrEmpty(err))
-            {
-                GUI.Label(new Rect(x, y, innerW, 18f), "ERR: " + err, _styleLabelMuted);
-                y += 18f;
-            }
-
-            if (SessionManager.IsConnected)
-            {
-                string role = SessionManager.IsHost ? "Host" : "Guest";
-                int rtt = (int)Math.Round(SessionManager.RttMs);
-                GUI.Label(new Rect(x, y, innerW, 18f),
-                    string.Format("ROLE: {0}  |  {1}  |  RTT: {2} ms", role,
-                        SessionManager.TransportKind == "steam" ? "STEAM" : "PORT: " + SessionManager.LocalPort, rtt), _styleLabel);
-                y += 18f;
-
-                string peerNick = string.IsNullOrEmpty(SessionManager.PeerNick) ? "Partner" : SessionManager.PeerNick;
-                string pScene = string.IsNullOrEmpty(RemotePlayerPuppet.CurrentScene) ? "-" : FormatSceneDisplay(RemotePlayerPuppet.CurrentScene);
-                string held = PlayerSync.GetHeldStateLabel(RemotePlayerPuppet.CurrentHeldState);
-                string distText = "-";
-                if (RemotePlayerPuppet.HasPose && Player.instance != null &&
-                    string.Equals(RemotePlayerPuppet.CurrentScene, GetActiveSceneName(), StringComparison.Ordinal))
-                {
-                    distText = Vector3.Distance(Player.instance.footPos, RemotePlayerPuppet.CurrentPosition).ToString("0.0") + " m";
-                }
-                GUI.Label(new Rect(x, y, innerW, 18f),
-                    string.Format("PARTNER: {0}  |  DIST: {1}", peerNick, distText), _styleLabel);
-                y += 18f;
-                GUI.Label(new Rect(x, y, innerW, 18f),
-                    string.Format("SCENE: {0} ({1})", pScene, held), _styleLabelMuted);
-                y += 22f;
-            }
-            else
-            {
-                GUI.Label(new Rect(x, y, innerW, 18f), "No partner connected.", _styleLabelMuted);
-                y += 22f;
-            }
-
-            DrawHLine(x, y, innerW);
-            y += 6f;
-
-            if (SteamService.IsReady && !SessionManager.IsConnected)
-            {
-                // Nobody to chat with yet, so the space lists who can be invited or joined.
-                DrawFriendList(x, y, innerW, r.yMax - y - 32f);
-                GUI.Label(new Rect(x, r.yMax - 26f, innerW, 18f), "F8 Menu | F9 HUD | G/L3 Ping | T Chat | Esc", _styleLabelMuted);
-                return;
-            }
-
-            // Chat log
-            GUI.Label(new Rect(x, y, innerW, 18f), "CHAT", _styleLabelBold);
-            y += 20f;
-
-            float chatH = (r.y + h) - y - 58f;
-            if (chatH < 60f) chatH = 60f;
-            Rect chatOuter = new Rect(x, y, innerW, chatH);
-            DrawBorderedBox(chatOuter, _texInputBg, _texCream, 1f);
-
-            List<object> history = SessionManager.GetChatHistory();
-            float lineH = 18f;
-            float contentH = Math.Max(chatH - 6f, history.Count * lineH + 4f);
-            Rect viewRect = new Rect(0f, 0f, innerW - 18f, contentH);
-            _chatScroll = GUI.BeginScrollView(new Rect(chatOuter.x + 2f, chatOuter.y + 2f, innerW - 4f, chatH - 4f), _chatScroll, viewRect);
-            for (int i = 0; i < history.Count; i++)
-            {
-                Dictionary<string, object> entry = history[i] as Dictionary<string, object>;
-                if (entry == null) continue;
-                string s = global::ObraDinnCoop.Bridge.SimpleJson.GetString(entry, "sender", "?");
-                string txt = global::ObraDinnCoop.Bridge.SimpleJson.GetString(entry, "text", string.Empty);
-                GUI.Label(new Rect(4f, i * lineH, innerW - 22f, lineH), s + ": " + txt, _styleLabel);
-            }
-            GUI.EndScrollView();
-
-            y += chatH + 6f;
-
-            bool sendPanelChat = false;
-            if (ev != null && ev.type == EventType.KeyDown &&
-                (ev.keyCode == KeyCode.Return || ev.keyCode == KeyCode.KeypadEnter) &&
-                GUI.GetNameOfFocusedControl() == "ObraDinnCoop_PanelChat")
-            {
-                sendPanelChat = true;
-                ev.Use();
-            }
-
-            _rectPanelChatField = new Rect(x, y, innerW - 64f, 22f);
-            GUI.SetNextControlName("ObraDinnCoop_PanelChat");
-            _chatDraft = GUI.TextField(_rectPanelChatField, _chatDraft, 200, _styleField);
-            _rectPanelSendBtn = new Rect(x + innerW - 58f, y, 58f, 22f);
-            if (GUI.Button(_rectPanelSendBtn, "SEND", _styleButton) || sendPanelChat)
-            {
-                DoSendChat(false);
-            }
-            y += 26f;
-
-            GUI.Label(new Rect(x, y, innerW, 18f), "F8 Menu | F9 HUD | G/L3 Ping | T Chat | Esc", _styleLabelMuted);
-        }
-
-        private static float DrawSteamRows(float x, float y, float innerW)
-        {
-            if (Event.current != null && Event.current.type == EventType.Repaint)
-            {
-                _steamButtons.Clear();
-            }
-
-            GUI.Label(new Rect(x, y + 2f, 76f, 20f), "STEAM:", _styleLabel);
-            Rect main = new Rect(x + 78f, y, innerW - 78f, 22f);
-            float halfW = (main.width - 8f) * 0.5f;
-            Rect left = new Rect(main.x, y, halfW, 22f);
-            Rect right = new Rect(main.x + halfW + 8f, y, halfW, 22f);
-
-            if (SteamService.State == SteamState.Starting)
-            {
-                GUI.Label(new Rect(main.x, y + 2f, main.width, 20f), "Connecting to Steam...", _styleLabelMuted);
-            }
-            else if (SteamService.State == SteamState.Failed)
-            {
-                GUI.Label(new Rect(main.x, y + 2f, main.width - 66f, 20f), SteamService.Error, _styleLabelMuted);
-                SteamButton(new Rect(main.xMax - 60f, y, 60f, 22f), "RETRY", SteamService.Retry);
-            }
-            else if (SteamService.HasInvite && !SessionManager.IsConnected)
-            {
-                SteamButton(new Rect(main.x, y, main.width - 34f, 22f), "JOIN " + SteamService.InviteFrom, SteamService.AcceptInvite);
-                SteamButton(new Rect(main.xMax - 28f, y, 28f, 22f), "X", SteamService.ClearInvite);
-            }
-            else if (SteamService.IsBusy)
-            {
-                GUI.Label(new Rect(main.x, y + 2f, main.width, 20f), "Waiting for Steam...", _styleLabelMuted);
-            }
-            else if (SteamService.IsHostingLobby)
-            {
-                if (SteamService.CanUseOverlay)
-                {
-                    SteamButton(left, "INVITE...", SteamService.OpenInviteOverlay);
-                    SteamButton(right, "COPY CODE", CopyLobbyCode);
-                }
-                else
-                {
-                    SteamButton(main, "COPY LOBBY CODE", CopyLobbyCode);
-                }
-            }
-            else if (SteamService.IsInLobby)
-            {
-                GUI.Label(new Rect(main.x, y + 2f, main.width, 20f), "In a friend's lobby", _styleLabelMuted);
-            }
-            else
-            {
-                SteamButton(main, "HOST ON STEAM", DoSteamHost);
-            }
-            return y + 28f;
-        }
-
-        private static void DrawFriendList(float x, float y, float innerW, float height)
-        {
-            GUI.Label(new Rect(x, y, innerW, 18f), "STEAM FRIENDS ONLINE", _styleLabelBold);
-            y += 20f;
-            height = Math.Max(48f, height - 20f);
-            Rect outer = new Rect(x, y, innerW, height);
-            DrawBorderedBox(outer, _texInputBg, _texCream, 1f);
-
-            List<SteamFriend> friends = SteamService.GetOnlineFriends();
-            if (friends.Count == 0)
-            {
-                GUI.Label(new Rect(x + 6f, y + 4f, innerW - 12f, 22f), "No friends online.", _styleLabelMuted);
-                return;
-            }
-
-            const float rowH = 24f;
-            Rect view = new Rect(outer.x + 2f, outer.y + 2f, innerW - 4f, height - 4f);
-            float rowW = view.width - 18f;
-            _friendsScroll = GUI.BeginScrollView(view, _friendsScroll, new Rect(0f, 0f, rowW, Math.Max(view.height - 2f, friends.Count * rowH)));
-            for (int i = 0; i < friends.Count; i++)
-            {
-                SteamFriend f = friends[i];
-                float rowY = i * rowH;
-                GUI.Label(new Rect(4f, rowY + 1f, rowW - 76f, 22f), f.Name, f.InSpacewar ? _styleLabel : _styleLabelMuted);
-                Rect btn = new Rect(rowW - 66f, rowY + 1f, 64f, 21f);
-                // Synthetic clicks use screen coordinates; rows scrolled out of view are not clickable.
-                Rect hit = new Rect(btn.x + view.x - _friendsScroll.x, btn.y + view.y - _friendsScroll.y, btn.width, btn.height);
-                bool visible = hit.y >= view.y && hit.yMax <= view.yMax;
-                if (f.Lobby != 0 && !SessionManager.IsHost)
-                {
-                    SteamButton(btn, hit, visible, "JOIN", delegate { DoSteamJoin(f); });
-                }
-                else
-                {
-                    SteamButton(btn, hit, visible, "INVITE", delegate { DoSteamInvite(f); });
-                }
-            }
-            GUI.EndScrollView();
-        }
-
-        private static void SteamButton(Rect r, string label, Action action)
-        {
-            SteamButton(r, r, true, label, action);
-        }
-
-        private static void SteamButton(Rect r, Rect screenRect, bool visible, string label, Action action)
-        {
-            if (visible && Event.current != null && Event.current.type == EventType.Repaint)
-            {
-                SteamButtonHit hit = new SteamButtonHit();
-                hit.Area = screenRect;
-                hit.Action = action;
-                _steamButtons.Add(hit);
-            }
-            if (GUI.Button(r, label, _styleButton))
-            {
-                action();
+                CoopNativeMenu.CloseTextPrompt();
             }
         }
 
-        private static void DoSteamHost()
-        {
-            CoopConfig.SetNick(_nickText);
-            SessionManager.HostSteam();
-        }
-
-        private static void DoSteamJoin(SteamFriend f)
-        {
-            CoopConfig.SetNick(_nickText);
-            SessionManager.JoinSteam(f.Lobby);
-            AddToast("Joining " + f.Name + "...");
-        }
-
-        private static void DoSteamInvite(SteamFriend f)
-        {
-            if (!SteamService.IsHostingLobby && !SteamService.IsBusy)
-            {
-                DoSteamHost();
-            }
-            SteamService.InviteFriend(f.Id);
-            AddToast("Invited " + f.Name + ".");
-        }
-
-        private static void CopyLobbyCode()
-        {
-            GUIUtility.systemCopyBuffer = SteamService.LobbyId.ToString();
-            AddToast("Lobby code copied. Your friend can paste it into JOIN IP.");
-        }
-
-        private static void HandleSteamReady()
-        {
-            if (_nickText == CoopConfig.DefaultNick)
-            {
-                _nickText = CoopConfig.Nick;
-            }
-        }
-
-        private static void HandleSteamHosted()
-        {
-            AddToast("Steam lobby open. Invite a friend from the F8 menu.");
-        }
-
-        private static void HandleSteamInvite(string friend)
-        {
-            AddToast(friend + " invited you. Press F8 to join.");
-        }
-
-        private static void DoHost()
-        {
-            CoopConfig.SetNick(_nickText);
-            int port = ParsePort(_hostPortText, 27777);
-            _hostPortText = port.ToString();
-            SessionManager.Host(port);
-            AddToast("Hosting on UDP port " + port);
-        }
-
-        private static void DoJoin()
-        {
-            CoopConfig.SetNick(_nickText);
-            int port = ParsePort(_joinPortText, 27777);
-            _joinPortText = port.ToString();
-            string ip = string.IsNullOrEmpty(_joinIpText) ? "127.0.0.1" : _joinIpText.Trim();
-            ulong lobby;
-            if (SteamService.TryParseLobbyId(ip, out lobby))
-            {
-                SessionManager.JoinSteam(lobby);
-                AddToast("Joining Steam lobby...");
-                return;
-            }
-            SessionManager.Join(ip, port);
-            AddToast("Joining " + ip + ":" + port + "...");
-        }
-
-        private static void DoDisconnect()
-        {
-            SessionManager.Disconnect();
-            AddToast("Disconnected from co-op session.");
-        }
-
-        private static void DoResync()
-        {
-            if (SessionManager.IsHost)
-            {
-                SessionManager.SendFullSnapshot();
-                AddToast("Sent full state snapshot to partner.");
-            }
-            else
-            {
-                SessionManager.RequestResync();
-                AddToast("Requested full state resync.");
-            }
-        }
-
-        private static void DoSendChat(bool closeQuickChat)
+        private static void DoSendChat()
         {
             string trimmed = _chatDraft != null ? _chatDraft.Trim() : string.Empty;
             if (!string.IsNullOrEmpty(trimmed))
             {
                 SessionManager.SendChat(trimmed);
-                _chatScroll.y = 99999f;
             }
             _chatDraft = string.Empty;
-            if (closeQuickChat)
-            {
-                _chatOpen = false;
-                _syntheticFocusedField = string.Empty;
-                FocusAndInput.UnlockCursor = _panelOpen;
-                FocusAndInput.BlockGameInputForOneFrame();
-            }
+            _chatOpen = false;
+            _syntheticFocusedField = string.Empty;
+            FocusAndInput.UnlockCursor = false;
+            FocusAndInput.BlockGameInputForOneFrame();
         }
 
         private static void ProcessSyntheticOverlayActions()
@@ -1186,110 +820,18 @@ namespace ObraDinnCoop.UI
                 _syntheticFocusedField = string.Empty;
                 return;
             }
-
-            if (_panelOpen)
+            if (CoopNativeMenu.IsTextPromptOpen)
             {
-                if (SteamService.State != SteamState.Off)
-                {
-                    for (int i = 0; i < _steamButtons.Count; i++)
-                    {
-                        if (_steamButtons[i].Area.Contains(pt))
-                        {
-                            _steamButtons[i].Action();
-                            return;
-                        }
-                    }
-                }
-                if (_rectHostBtn.Contains(pt))
-                {
-                    DoHost();
-                    return;
-                }
-                if (_rectJoinBtn.Contains(pt))
-                {
-                    DoJoin();
-                    return;
-                }
-                if (_rectDisconnectBtn.Contains(pt))
-                {
-                    DoDisconnect();
-                    return;
-                }
-                if (_rectResyncBtn.Contains(pt))
-                {
-                    DoResync();
-                    return;
-                }
-                if (_rectHudToggleBtn.Contains(pt))
-                {
-                    _showHudPill = !_showHudPill;
-                    return;
-                }
-                if (_rectFollowBookBtn.Contains(pt))
-                {
-                    BookSync.SetFollowPartnerPage(!BookSync.FollowPartnerPage);
-                    AddToast(BookSync.FollowPartnerPage ? "Following partner's Logbook page." : "Independent Logbook browsing.");
-                    return;
-                }
-                if (_rectPanelSendBtn.Contains(pt))
-                {
-                    DoSendChat(false);
-                    return;
-                }
-                if (_rectNickField.Contains(pt))
-                {
-                    _syntheticFocusedField = "nick";
-                    _pendingFocusControl = "ObraDinnCoop_Nick";
-                    return;
-                }
-                if (_rectHostPortField.Contains(pt))
-                {
-                    _syntheticFocusedField = "hostPort";
-                    _pendingFocusControl = "ObraDinnCoop_HostPort";
-                    return;
-                }
-                if (_rectJoinIpField.Contains(pt))
-                {
-                    _syntheticFocusedField = "joinIp";
-                    _pendingFocusControl = "ObraDinnCoop_JoinIp";
-                    return;
-                }
-                if (_rectJoinPortField.Contains(pt))
-                {
-                    _syntheticFocusedField = "joinPort";
-                    _pendingFocusControl = "ObraDinnCoop_JoinPort";
-                    return;
-                }
-                if (_rectPanelChatField.Contains(pt))
-                {
-                    _syntheticFocusedField = "panelChat";
-                    _pendingFocusControl = "ObraDinnCoop_PanelChat";
-                    return;
-                }
-                if (!_rectPanel.Contains(pt))
-                {
-                    _syntheticFocusedField = string.Empty;
-                }
+                if (_rectTextPromptOkBtn.Contains(pt)) CoopNativeMenu.SubmitTextPrompt();
+                else if (_rectTextPromptCancelBtn.Contains(pt)) CoopNativeMenu.CloseTextPrompt();
+                else if (_rectTextPromptField.Contains(pt)) _syntheticFocusedField = "directPrompt";
                 return;
             }
-
             if (_chatOpen)
             {
-                if (_rectQuickChatSendBtn.Contains(pt))
-                {
-                    DoSendChat(true);
-                    return;
-                }
-                if (_rectQuickChatField.Contains(pt))
-                {
-                    _syntheticFocusedField = "quickChat";
-                    _pendingFocusControl = "ObraDinnCoop_QuickChat";
-                    return;
-                }
-                if (!_rectQuickChatBar.Contains(pt))
-                {
-                    _syntheticFocusedField = string.Empty;
-                }
+                if (_rectQuickChatSendBtn.Contains(pt)) DoSendChat();
+                else if (_rectQuickChatField.Contains(pt)) _syntheticFocusedField = "quickChat";
+                else if (!_rectQuickChatBar.Contains(pt)) _syntheticFocusedField = string.Empty;
             }
         }
 
@@ -1299,82 +841,40 @@ namespace ObraDinnCoop.UI
             {
                 return;
             }
-            if (string.IsNullOrEmpty(_syntheticFocusedField))
+            string target = CoopNativeMenu.IsTextPromptOpen ? "directPrompt" : "quickChat";
+            if (!string.IsNullOrEmpty(_syntheticFocusedField))
             {
-                _syntheticFocusedField = _chatOpen && !_panelOpen ? "quickChat" : "panelChat";
+                target = _syntheticFocusedField;
             }
-
             for (int i = 0; i < text.Length; i++)
             {
                 char ch = text[i];
-                if (ch == '\b')
-                {
-                    ApplySyntheticBackspace();
-                }
-                else if (ch == '\r' || ch == '\n')
-                {
-                    ApplySyntheticOverlayKey(KeyCode.Return);
-                }
+                if (ch == '\b') ApplySyntheticBackspace(target);
+                else if (ch == '\r' || ch == '\n') ApplySyntheticOverlayKey(KeyCode.Return);
                 else if (ch >= 32 && ch < 127)
                 {
-                    AppendCharToFocusedField(ch);
+                    if (target == "directPrompt")
+                    {
+                        if (CoopNativeMenu.TextPromptValue.Length < 64)
+                            CoopNativeMenu.TextPromptValue += ch;
+                    }
+                    else
+                    {
+                        if (_chatDraft.Length < 200)
+                            _chatDraft += ch;
+                    }
                 }
             }
         }
 
-        private static void AppendCharToFocusedField(char ch)
+        private static void ApplySyntheticBackspace(string target)
         {
-            if (_syntheticFocusedField == "nick")
+            if (target == "directPrompt")
             {
-                if (_nickText == null) _nickText = string.Empty;
-                if (_nickText.Length < 24)
-                {
-                    _nickText = _nickText + ch;
-                    CoopConfig.SetNick(_nickText);
-                }
+                string v = CoopNativeMenu.TextPromptValue;
+                if (!string.IsNullOrEmpty(v)) CoopNativeMenu.TextPromptValue = v.Substring(0, v.Length - 1);
             }
-            else if (_syntheticFocusedField == "hostPort")
-            {
-                if (_hostPortText == null) _hostPortText = string.Empty;
-                if (_hostPortText.Length < 5) _hostPortText = _hostPortText + ch;
-            }
-            else if (_syntheticFocusedField == "joinIp")
-            {
-                if (_joinIpText == null) _joinIpText = string.Empty;
-                if (_joinIpText.Length < 64) _joinIpText = _joinIpText + ch;
-            }
-            else if (_syntheticFocusedField == "joinPort")
-            {
-                if (_joinPortText == null) _joinPortText = string.Empty;
-                if (_joinPortText.Length < 5) _joinPortText = _joinPortText + ch;
-            }
-            else if (_syntheticFocusedField == "panelChat" || _syntheticFocusedField == "quickChat")
-            {
-                if (_chatDraft == null) _chatDraft = string.Empty;
-                if (_chatDraft.Length < 200) _chatDraft = _chatDraft + ch;
-            }
-        }
-
-        private static void ApplySyntheticBackspace()
-        {
-            if (_syntheticFocusedField == "nick" && !string.IsNullOrEmpty(_nickText))
-            {
-                _nickText = _nickText.Substring(0, _nickText.Length - 1);
-                CoopConfig.SetNick(_nickText);
-            }
-            else if (_syntheticFocusedField == "hostPort" && !string.IsNullOrEmpty(_hostPortText))
-            {
-                _hostPortText = _hostPortText.Substring(0, _hostPortText.Length - 1);
-            }
-            else if (_syntheticFocusedField == "joinIp" && !string.IsNullOrEmpty(_joinIpText))
-            {
-                _joinIpText = _joinIpText.Substring(0, _joinIpText.Length - 1);
-            }
-            else if (_syntheticFocusedField == "joinPort" && !string.IsNullOrEmpty(_joinPortText))
-            {
-                _joinPortText = _joinPortText.Substring(0, _joinPortText.Length - 1);
-            }
-            else if ((_syntheticFocusedField == "panelChat" || _syntheticFocusedField == "quickChat") && !string.IsNullOrEmpty(_chatDraft))
+            else if (!string.IsNullOrEmpty(_chatDraft))
             {
                 _chatDraft = _chatDraft.Substring(0, _chatDraft.Length - 1);
             }
@@ -1384,8 +884,12 @@ namespace ObraDinnCoop.UI
         {
             if (key == KeyCode.Escape)
             {
+                if (CoopNativeMenu.IsTextPromptOpen)
+                {
+                    CoopNativeMenu.CloseTextPrompt();
+                    return;
+                }
                 _chatOpen = false;
-                _panelOpen = false;
                 _syntheticFocusedField = string.Empty;
                 FocusAndInput.UnlockCursor = false;
                 FocusAndInput.BlockGameInputForOneFrame();
@@ -1393,30 +897,13 @@ namespace ObraDinnCoop.UI
             }
             if (key == KeyCode.Backspace)
             {
-                ApplySyntheticBackspace();
+                ApplySyntheticBackspace(CoopNativeMenu.IsTextPromptOpen ? "directPrompt" : "quickChat");
                 return;
             }
             if (key == KeyCode.Return || key == KeyCode.KeypadEnter)
             {
-                if (_chatOpen && !_panelOpen)
-                {
-                    DoSendChat(true);
-                }
-                else if (_panelOpen)
-                {
-                    if (_syntheticFocusedField == "panelChat")
-                    {
-                        DoSendChat(false);
-                    }
-                    else if (_syntheticFocusedField == "hostPort")
-                    {
-                        DoHost();
-                    }
-                    else if (_syntheticFocusedField == "joinIp" || _syntheticFocusedField == "joinPort")
-                    {
-                        DoJoin();
-                    }
-                }
+                if (CoopNativeMenu.IsTextPromptOpen) CoopNativeMenu.SubmitTextPrompt();
+                else if (_chatOpen) DoSendChat();
             }
         }
 
@@ -1428,12 +915,20 @@ namespace ObraDinnCoop.UI
             }
             float x = Mathf.Round(pos.x);
             float y = Mathf.Round(pos.y);
-            // Dark 3px-wide outline so the 1-bit crosshair stands out on both light and dark pixels.
             GUI.DrawTexture(new Rect(x - 6f, y - 1f, 13f, 3f), _texBg);
             GUI.DrawTexture(new Rect(x - 1f, y - 6f, 3f, 13f), _texBg);
-            // Crisp cream inner crosshair.
             GUI.DrawTexture(new Rect(x - 5f, y, 11f, 1f), _texCream);
             GUI.DrawTexture(new Rect(x, y - 5f, 1f, 11f), _texCream);
+        }
+
+        private static void HandleSteamHosted()
+        {
+            AddToast("Steam lobby open. Invite a friend via Pause / Title -> Co-op.");
+        }
+
+        private static void HandleSteamInvite(string friend)
+        {
+            AddToast(friend + " invited you. Open Title / Pause -> Co-op to join.");
         }
 
         private static void HandlePeerConnected(string peerNick, byte peerId)
@@ -1455,17 +950,18 @@ namespace ObraDinnCoop.UI
             }
             string s = string.IsNullOrEmpty(sender) ? "?" : sender;
             AddToast(s + ": " + text);
-            _chatScroll.y = 99999f;
         }
 
-        private static int ParsePort(string text, int fallback)
+        private static bool IsPauseMenuOpen()
         {
-            int p;
-            if (int.TryParse(text, out p) && p > 0 && p <= 65535)
+            try
             {
-                return p;
+                return SettingsMenu.it != null && SettingsMenu.it.mode == SettingsMenu.Mode.Pause && SettingsMenu.it.gameObject.activeInHierarchy;
             }
-            return fallback;
+            catch
+            {
+                return false;
+            }
         }
 
         private static bool IsBookOpen()
@@ -1511,14 +1007,6 @@ namespace ObraDinnCoop.UI
             }
         }
 
-        private static void DrawHLine(float x, float y, float width)
-        {
-            if (_texCream != null)
-            {
-                GUI.DrawTexture(new Rect(x, y, width, 1f), _texCream);
-            }
-        }
-
         private static Texture2D MakeTex(Color c)
         {
             Texture2D t = new Texture2D(1, 1, TextureFormat.ARGB32, false);
@@ -1532,6 +1020,7 @@ namespace ObraDinnCoop.UI
         {
             if (_texBg != null) { UnityEngine.Object.Destroy(_texBg); _texBg = null; }
             if (_texPillBg != null) { UnityEngine.Object.Destroy(_texPillBg); _texPillBg = null; }
+            if (_texHighlightBg != null) { UnityEngine.Object.Destroy(_texHighlightBg); _texHighlightBg = null; }
             if (_texCream != null) { UnityEngine.Object.Destroy(_texCream); _texCream = null; }
             if (_texInputBg != null) { UnityEngine.Object.Destroy(_texInputBg); _texInputBg = null; }
             if (_texBtnBg != null) { UnityEngine.Object.Destroy(_texBtnBg); _texBtnBg = null; }
@@ -1547,14 +1036,11 @@ namespace ObraDinnCoop.UI
 
             _texBg = MakeTex(ColBg);
             _texPillBg = MakeTex(ColPillBg);
+            _texHighlightBg = MakeTex(ColHighlightBg);
             _texCream = MakeTex(ColCream);
             _texInputBg = MakeTex(ColInputBg);
             _texBtnBg = MakeTex(ColBtnBg);
             _texBtnHover = MakeTex(ColBtnHover);
-
-            _stylePanel = new GUIStyle(GUI.skin.box);
-            _stylePanel.normal.background = _texBg;
-            _stylePanel.normal.textColor = ColCream;
 
             _styleLabel = new GUIStyle(GUI.skin.label);
             _styleLabel.fontSize = 12;
