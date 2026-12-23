@@ -333,8 +333,11 @@ def main() -> int:
 
     steam_dll = ensure_steam_dll()
     if not args.no_deploy:
-        for slot in ("host", "client"):
-            plugins_dir = instances_dir / slot / "BepInEx" / "plugins"
+        targets = [instances_dir / slot / "BepInEx" / "plugins" for slot in ("host", "client")]
+        for extra in config.get("deploy_dirs", []):
+            if extra:
+                targets.append(Path(extra))
+        for plugins_dir in targets:
             plugins_dir.mkdir(parents=True, exist_ok=True)
             dst = plugins_dir / output_dll.name
             shutil.copy2(output_dll, dst)
