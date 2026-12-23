@@ -1057,7 +1057,7 @@ namespace ObraDinnCoop.Sync
 
             if (gainedWatch)
             {
-                EmitToast("Partner acquired the pocket watch!");
+                EmitToast("Pocket Watch & Logbook unlocked! (Shared with partner)");
             }
             if (gainedManifest)
             {

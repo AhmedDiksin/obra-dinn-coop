@@ -22,6 +22,26 @@ namespace ObraDinnCoop.Sync
 
         private static bool _initialized;
 
+        // Optional Logbook page-follow toggle (OFF by default so players browse independently)
+        // plus strictly spoiler-free partner page indicator.
+        private static bool _followPartnerPage;
+        private static string _lastSentPageId = string.Empty;
+        private static float _nextPagePollTime;
+        private static string _partnerPageId = string.Empty;
+        private static string _partnerPageLabel = string.Empty;
+
+        public static bool FollowPartnerPage { get { return _followPartnerPage; } }
+        public static string PartnerPageLabel { get { return _partnerPageLabel; } }
+
+        public static void SetFollowPartnerPage(bool follow)
+        {
+            _followPartnerPage = follow;
+            if (follow && !string.IsNullOrEmpty(_partnerPageId))
+            {
+                TryGoToPageId(_partnerPageId);
+            }
+        }
+
         // Memory-to-book reveal snap & sync barrier state.
         private static bool _inRevealNewPages;
         private static bool _revealBarrierActive;
@@ -49,6 +69,7 @@ namespace ObraDinnCoop.Sync
         private static FieldInfo _fiBookContent;
         private static FieldInfo _fiSkipNextBagCloseSound;
         private static FieldInfo _fiPageSpec;
+        private static FieldInfo _fiBookSpec;
         private static FieldInfo _fiBookmark;
         private static MethodInfo _miCloseAllPopupsInstantly;
         private static MethodInfo _miCloseTopPopupInstantly;
@@ -92,6 +113,7 @@ namespace ObraDinnCoop.Sync
         public static void Tick()
         {
             TickRevealBarrier();
+            TickBookPageSync();
             if (ApplyGuard.IsActive)
             {
                 return;
@@ -144,6 +166,10 @@ namespace ObraDinnCoop.Sync
 
             _completedRevealMoments.Clear();
             _deferredRemoteReveals.Clear();
+            _partnerPageId = string.Empty;
+            _partnerPageLabel = string.Empty;
+            _lastSentPageId = string.Empty;
+            _followPartnerPage = false;
             SessionManager.OnMessageReceived -= HandleMessage;
             SessionManager.OnSnapshotApplied -= HandleSnapshotApplied;
             SessionManager.OnPeerDisconnected -= HandlePeerDisconnected;
@@ -153,7 +179,137 @@ namespace ObraDinnCoop.Sync
         private static void HandlePeerDisconnected()
         {
             _completedRevealMoments.Clear();
+            _partnerPageId = string.Empty;
+            _partnerPageLabel = string.Empty;
+            _lastSentPageId = string.Empty;
             ResetRevealBarrier(true);
+        }
+
+        private static string FormatSpoilerFreePageLabel(BookSpec.PageSpec ps)
+        {
+            if (ps == null)
+            {
+                return string.Empty;
+            }
+            string tid = ps.templateId.ToString();
+            if (string.Equals(tid, "Map", StringComparison.OrdinalIgnoreCase)) return "Ship Map";
+            if (string.Equals(tid, "Manifest", StringComparison.OrdinalIgnoreCase) || string.Equals(tid, "Crew", StringComparison.OrdinalIgnoreCase)) return "Roster";
+            if (string.Equals(tid, "Glossary", StringComparison.OrdinalIgnoreCase)) return "Glossary";
+            if (string.Equals(tid, "Cover", StringComparison.OrdinalIgnoreCase)) return "Cover";
+            if (ps.pageNumL > 0) return "p. " + ps.pageNumL;
+            return "Logbook";
+        }
+
+        private static void TickBookPageSync()
+        {
+            if (!IsSyncActive())
+            {
+                return;
+            }
+            float now = Time.realtimeSinceStartup;
+            if (now < _nextPagePollTime)
+            {
+                return;
+            }
+            _nextPagePollTime = now + 0.25f;
+
+            ResolveBookReflection();
+            Book active = null;
+            try { active = Book.active; } catch { active = null; }
+            if (active == null || !active.isActiveAndEnabled)
+            {
+                if (!string.IsNullOrEmpty(_lastSentPageId))
+                {
+                    _lastSentPageId = string.Empty;
+                    SendBookPageUpdate(string.Empty, string.Empty, true);
+                }
+                return;
+            }
+            try
+            {
+                BookSpec.PageSpec ps = _fiPageSpec != null ? (_fiPageSpec.GetValue(active) as BookSpec.PageSpec) : null;
+                if (ps == null || string.IsNullOrEmpty(ps.id))
+                {
+                    return;
+                }
+                if (!string.Equals(ps.id, _lastSentPageId, StringComparison.Ordinal))
+                {
+                    _lastSentPageId = ps.id;
+                    SendBookPageUpdate(ps.id, FormatSpoilerFreePageLabel(ps), false);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void SendBookPageUpdate(string pageId, string label, bool reliable)
+        {
+            if (!IsSyncActive())
+            {
+                return;
+            }
+            byte[] payload = Protocol.EncodePayload(delegate(BinaryWriter bw)
+            {
+                bw.Write(pageId ?? string.Empty);
+                bw.Write(label ?? string.Empty);
+            });
+            if (reliable)
+            {
+                SessionManager.SendReliable(MsgType.BookPageUpdate, payload);
+            }
+            else
+            {
+                SessionManager.SendUnreliable(MsgType.BookPageUpdate, payload);
+            }
+        }
+
+        private static void HandleBookPageUpdate(BinaryReader br)
+        {
+            string pageId = br.ReadString();
+            string label = br.ReadString();
+            _partnerPageId = pageId ?? string.Empty;
+            _partnerPageLabel = label ?? string.Empty;
+            if (_followPartnerPage && !string.IsNullOrEmpty(_partnerPageId))
+            {
+                TryGoToPageId(_partnerPageId);
+            }
+        }
+
+        private static void TryGoToPageId(string pageId)
+        {
+            if (string.IsNullOrEmpty(pageId) || _inRevealNewPages || _revealBarrierActive)
+            {
+                return;
+            }
+            try
+            {
+                ResolveBookReflection();
+                Book active = Book.active;
+                if (active == null || !active.isActiveAndEnabled || active.inAnim || _fiBookSpec == null)
+                {
+                    return;
+                }
+                BookSpec spec = _fiBookSpec.GetValue(active) as BookSpec;
+                if (spec == null)
+                {
+                    return;
+                }
+                BookSpec.PageSpec ps = spec.FindPage(pageId);
+                if (ps != null)
+                {
+                    BookSpec.PageSpec cur = _fiPageSpec != null ? (_fiPageSpec.GetValue(active) as BookSpec.PageSpec) : null;
+                    if (cur != ps)
+                    {
+                        // Pre-update _lastSentPageId so mutual FOLLOW BOOK does not echo back.
+                        _lastSentPageId = ps.id;
+                        active.GoToPage(ps, 0.25f, false, null);
+                    }
+                }
+            }
+            catch
+            {
+            }
         }
 
         public static bool IsRevealBarrierHolding(string momentId)
@@ -552,6 +708,7 @@ namespace ObraDinnCoop.Sync
             _fiBookContent = bt.GetField("bookContent", instNonPub);
             _fiSkipNextBagCloseSound = bt.GetField("skipNextBagCloseSound", instNonPub);
             _fiPageSpec = bt.GetField("pageSpec", instNonPub);
+            _fiBookSpec = bt.GetField("bookSpec", instNonPub);
             _fiBookmark = bt.GetField("bookmark", instNonPub);
             _miCloseAllPopupsInstantly = bt.GetMethod("CloseAllPopupsInstantly", instNonPub, null, new Type[] { typeof(bool) }, null);
             _miCloseTopPopupInstantly = bt.GetMethod("CloseTopPopupInstantly", instNonPub, null, Type.EmptyTypes, null);
@@ -1072,6 +1229,9 @@ namespace ObraDinnCoop.Sync
                     break;
                 case MsgType.BookRevealReady:
                     HandleBookRevealReady(br);
+                    break;
+                case MsgType.BookPageUpdate:
+                    HandleBookPageUpdate(br);
                     break;
             }
         }

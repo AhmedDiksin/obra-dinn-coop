@@ -34,6 +34,7 @@ namespace ObraDinnCoop.UI
         private static bool _initialized;
         private static bool _panelOpen;
         private static bool _chatOpen;
+        private static bool _showHudPill = true;
         private static bool _focusChatNextGui;
         private static bool _ignoreNextOpeningChar;
         private static string _syntheticFocusedField = string.Empty;
@@ -49,6 +50,8 @@ namespace ObraDinnCoop.UI
         private static Rect _rectJoinBtn;
         private static Rect _rectDisconnectBtn;
         private static Rect _rectResyncBtn;
+        private static Rect _rectHudToggleBtn;
+        private static Rect _rectFollowBookBtn;
         private static Rect _rectPanelChatField;
         private static Rect _rectPanelSendBtn;
         private static Rect _rectQuickChatBar;
@@ -247,6 +250,12 @@ namespace ObraDinnCoop.UI
                 FocusAndInput.UnlockCursor = _panelOpen || _chatOpen;
             }
 
+            // Toggle top-right CO-OP status pill with F9.
+            if (Input.GetKeyDown(KeyCode.F9) || FocusAndInput.ConsumeSyntheticKeyDown(KeyCode.F9))
+            {
+                _showHudPill = !_showHudPill;
+            }
+
             // Quick-open chat input with T when connected and not already typing.
             if ((Input.GetKeyDown(KeyCode.T) || FocusAndInput.ConsumeSyntheticKeyDown(KeyCode.T)) &&
                 SessionManager.IsConnected && !IsCapturingInput)
@@ -284,7 +293,7 @@ namespace ObraDinnCoop.UI
 
             bool bookOpen = IsBookOpen();
             string statusText = null;
-            if (SessionManager.IsConnected)
+            if (SessionManager.IsConnected && _showHudPill)
             {
                 _lastHudStatusRect = ComputeStatusPillRect(out statusText);
             }
@@ -299,8 +308,21 @@ namespace ObraDinnCoop.UI
                 DrawWorldLabels();
             }
 
-            // Always-light corner status pill when connected.
-            if (SessionManager.IsConnected)
+            // Optional lightweight spoiler-free badge showing which page partner has open.
+            if (bookOpen && SessionManager.IsConnected && !string.IsNullOrEmpty(BookSync.PartnerPageLabel))
+            {
+                string followTag = BookSync.FollowPartnerPage ? " [FOLLOW]" : string.Empty;
+                string badge = "Partner: " + BookSync.PartnerPageLabel + followTag;
+                Vector2 bsz = _stylePill.CalcSize(new GUIContent(badge));
+                float bw = bsz.x + 16f;
+                float bh = 22f;
+                Rect br = new Rect(Screen.width - bw - 12f, Screen.height - bh - 12f, bw, bh);
+                DrawBorderedBox(br, _texPillBg, _texCream, 1f);
+                GUI.Label(br, badge, _stylePill);
+            }
+
+            // Always-light corner status pill when connected (toggleable via F9 or F8 panel).
+            if (SessionManager.IsConnected && _showHudPill)
             {
                 DrawStatusPill(_lastHudStatusRect, statusText);
             }
@@ -392,11 +414,12 @@ namespace ObraDinnCoop.UI
                 return;
             }
             Camera cam = pl.mainCamera;
+            _drawnWorldTagRects.Clear();
 
             if (RemotePlayerPuppet.IsVisible && !RemotePlayerPuppet.IsCulledClose)
             {
                 string nick = string.IsNullOrEmpty(SessionManager.PeerNick) ? "Partner" : SessionManager.PeerNick;
-                DrawProjectedTag(cam, RemotePlayerPuppet.HeadWorldPosition, "[" + nick + "]");
+                DrawProjectedTag(cam, RemotePlayerPuppet.HeadWorldPosition, "[" + nick + "]", false);
             }
 
             List<PlayerSync.ActiveCluePing> pings = PlayerSync.GetActivePingsForUI();
@@ -408,24 +431,43 @@ namespace ObraDinnCoop.UI
             }
         }
 
-        private static void DrawProjectedTag(Camera cam, Vector3 worldPos, string text)
+        private static readonly List<Rect> _drawnWorldTagRects = new List<Rect>(8);
+
+        private static void DrawProjectedTag(Camera cam, Vector3 worldPos, string text, bool avoidOverlap)
         {
-            Vector3 sp = cam.WorldToScreenPoint(worldPos);
-            if (sp.z <= 0.1f || sp.z > 49f)
+            // Use WorldToViewportPoint (normalized 0..1) scaled to Screen.width/height so
+            // labels stay locked to world positions even when Obra Dinn's 1-bit camera renders
+            // at an internal resolution different from the display window (e.g. 960x540 -> 1920x1080).
+            Vector3 vp = cam.WorldToViewportPoint(worldPos);
+            if (vp.z <= 0.1f || vp.z > 49f)
             {
                 return;
             }
-            if (sp.x < 0f || sp.x > Screen.width || sp.y < 0f || sp.y > Screen.height)
+            if (vp.x < 0f || vp.x > 1f || vp.y < 0f || vp.y > 1f)
             {
                 return;
             }
+            float spX = vp.x * Screen.width;
+            float spY = vp.y * Screen.height;
 
             Vector2 sz = _styleWorldTag.CalcSize(new GUIContent(text));
             float w = sz.x + 10f;
             float h = sz.y + 4f;
-            float guiX = Mathf.Clamp(sp.x - w * 0.5f, 4f, Screen.width - w - 4f);
-            float guiY = Mathf.Clamp((Screen.height - sp.y) - h, 4f, Screen.height - h - 4f);
+            float guiX = Mathf.Clamp(spX - w * 0.5f, 4f, Screen.width - w - 4f);
+            float guiY = Mathf.Clamp((Screen.height - spY) - h, 4f, Screen.height - h - 4f);
             Rect r = new Rect(guiX, guiY, w, h);
+
+            if (avoidOverlap)
+            {
+                for (int i = 0; i < _drawnWorldTagRects.Count; i++)
+                {
+                    Rect existing = _drawnWorldTagRects[i];
+                    if (r.Overlaps(existing))
+                    {
+                        r.y = Mathf.Clamp(existing.y - h - 4f, 4f, Screen.height - h - 4f);
+                    }
+                }
+            }
 
             if (OverlapsHudStatus(r, 4f))
             {
@@ -434,12 +476,14 @@ namespace ObraDinnCoop.UI
 
             DrawBorderedBox(r, _texPillBg, _texCream, 1f);
             GUI.Label(r, text, _styleWorldTag);
+            _drawnWorldTagRects.Add(r);
         }
 
         private static void DrawPingIndicator(Camera cam, PlayerSync.ActiveCluePing p)
         {
             Vector3 worldPos = p.Position + new Vector3(0f, 1.85f, 0f);
-            Vector3 sp = cam.WorldToScreenPoint(worldPos);
+            Vector3 vp = cam.WorldToViewportPoint(worldPos);
+            Vector3 sp = new Vector3(vp.x * Screen.width, vp.y * Screen.height, vp.z);
             const float margin = 20f;
 
             bool inFront = sp.z > 0.1f;
@@ -449,7 +493,7 @@ namespace ObraDinnCoop.UI
 
             if (inside && sp.z <= 49f)
             {
-                DrawProjectedTag(cam, worldPos, "[PING: " + p.Label + "]");
+                DrawProjectedTag(cam, worldPos, "[PING: " + p.Label + "]", true);
                 return;
             }
 
@@ -626,7 +670,7 @@ namespace ObraDinnCoop.UI
             float panelX = Screen.height <= 480 ? 12f : 16f;
             float panelY = Screen.height <= 480 ? 10f : 16f;
             float w = Mathf.Min(360f, Screen.width - panelX * 2f);
-            float h = Mathf.Min(452f, Screen.height - panelY * 2f);
+            float h = Mathf.Min(480f, Screen.height - panelY * 2f);
             Rect r = new Rect(panelX, panelY, w, h);
             _rectPanel = r;
             DrawBorderedBox(r, _texBg, _texCream, 1f);
@@ -720,7 +764,21 @@ namespace ObraDinnCoop.UI
             {
                 DoResync();
             }
-            y += 30f;
+            y += 26f;
+
+            // QoL toggles: top-right HUD pill visibility & optional Logbook page follow
+            _rectHudToggleBtn = new Rect(x, y, halfW, 22f);
+            if (GUI.Button(_rectHudToggleBtn, _showHudPill ? "HUD: ON (F9)" : "HUD: OFF (F9)", _styleButton))
+            {
+                _showHudPill = !_showHudPill;
+            }
+            _rectFollowBookBtn = new Rect(x + halfW + 8f, y, halfW, 22f);
+            if (GUI.Button(_rectFollowBookBtn, BookSync.FollowPartnerPage ? "FOLLOW BOOK: ON" : "FOLLOW BOOK: OFF", _styleButton))
+            {
+                BookSync.SetFollowPartnerPage(!BookSync.FollowPartnerPage);
+                AddToast(BookSync.FollowPartnerPage ? "Following partner's Logbook page." : "Independent Logbook browsing.");
+            }
+            y += 28f;
 
             DrawHLine(x, y, innerW);
             y += 6f;
@@ -811,7 +869,7 @@ namespace ObraDinnCoop.UI
             }
             y += 26f;
 
-            GUI.Label(new Rect(x, y, innerW, 18f), "F8 Menu | G Ping Clue | T Chat | Esc Close", _styleLabelMuted);
+            GUI.Label(new Rect(x, y, innerW, 18f), "F8 Menu | F9 HUD | G/L3 Ping | T Chat | Esc", _styleLabelMuted);
         }
 
         private static void DoHost()
@@ -948,6 +1006,17 @@ namespace ObraDinnCoop.UI
                 if (_rectResyncBtn.Contains(pt))
                 {
                     DoResync();
+                    return;
+                }
+                if (_rectHudToggleBtn.Contains(pt))
+                {
+                    _showHudPill = !_showHudPill;
+                    return;
+                }
+                if (_rectFollowBookBtn.Contains(pt))
+                {
+                    BookSync.SetFollowPartnerPage(!BookSync.FollowPartnerPage);
+                    AddToast(BookSync.FollowPartnerPage ? "Following partner's Logbook page." : "Independent Logbook browsing.");
                     return;
                 }
                 if (_rectPanelSendBtn.Contains(pt))

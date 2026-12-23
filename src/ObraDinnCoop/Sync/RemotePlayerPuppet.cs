@@ -20,7 +20,8 @@ namespace ObraDinnCoop.Sync
         private const string PuppetRootName = "ObraDinnCoop_RemotePlayerPuppet";
         private const float SmoothSpeed = 14f;
         private const float SnapDistanceSq = 36f; // 6 m
-        private const float CloseCullDistance = 1.05f;
+        // Tightened per real-playtest feedback so partner stays rendered in hallways & on stairs.
+        private const float CloseCullDistance = 0.38f;
 
         // Bone indices for the 67-bindpose native OneBit/Human skeleton (verified live on Ship).
         private const int B_Hips = 0;
@@ -139,6 +140,10 @@ namespace ObraDinnCoop.Sync
         private static float _currentCrouchT;
         private static float _smoothedSpeed;
         private static float _walkPhase;
+        private static int _lastFootstepHalfCycle = -1;
+        private static AudioSource _footstepSource;
+        private static AudioClip[] _footstepClips;
+        private static bool _triedFootstepClips;
         private static float _bookBlend;
         private static float _watchBlend;
         private static bool _isVisible;
@@ -215,6 +220,9 @@ namespace ObraDinnCoop.Sync
             _fbLegRight = null;
             _watchIsNativeMesh = false;
             _triedNativeBuildThisScene = false;
+            _footstepSource = null;
+            _footstepClips = null;
+            _triedFootstepClips = false;
             DestroyClonedAssets();
         }
 
@@ -227,6 +235,7 @@ namespace ObraDinnCoop.Sync
             _currentCrouchT = 0f;
             _smoothedSpeed = 0f;
             _walkPhase = 0f;
+            _lastFootstepHalfCycle = -1;
             _bookBlend = 0f;
             _watchBlend = 0f;
             _lastPoseRealTime = 0f;
@@ -286,6 +295,8 @@ namespace ObraDinnCoop.Sync
             {
                 _lastActiveScene = activeScene;
                 _triedNativeBuildThisScene = false;
+                _triedFootstepClips = false;
+                _footstepClips = null;
             }
 
             // Try to acquire/hot-swap to the native rigged OneBit/Human character as soon as Ship loads.
@@ -592,6 +603,15 @@ namespace ObraDinnCoop.Sync
                         Material cm = new Material(srcMats[i]);
                         cm.name = "ObraDinnCoop_HumanMat_" + i;
                         cm.hideFlags = HideFlags.DontUnloadUnusedAsset;
+                        // Gently lift dark albedo so backlit/shadowed partner silhouettes stay readable in 1-bit.
+                        if (cm.HasProperty("_Color"))
+                        {
+                            cm.color = Color.Lerp(cm.color, new Color(0.92f, 0.91f, 0.85f, 1f), 0.38f);
+                        }
+                        if (cm.HasProperty("_EmissionColor"))
+                        {
+                            cm.SetColor("_EmissionColor", new Color(0.08f, 0.08f, 0.07f, 1f));
+                        }
                         clonedMats[i] = cm;
                     }
                 }
@@ -664,7 +684,7 @@ namespace ObraDinnCoop.Sync
                 smr.updateWhenOffscreen = true;
                 smr.shadowCastingMode = ShadowCastingMode.Off;
                 smr.receiveShadows = false;
-                smr.localBounds = new Bounds(new Vector3(0f, 0.95f, 0f), new Vector3(2.2f, 2.2f, 2.2f));
+                smr.localBounds = new Bounds(new Vector3(0f, 1.0f, 0f), new Vector3(4.0f, 4.0f, 4.0f));
 
                 // Commit native rig & hot-swap out fallback rig.
                 if (_nativeRigRoot != null)
@@ -987,6 +1007,16 @@ namespace ObraDinnCoop.Sync
             if (dt > 0f && walkFactor > 0.02f)
             {
                 _walkPhase += dt * Mathf.Lerp(4.5f, 8.2f, walkFactor);
+                int halfCycle = (int)Mathf.Floor(_walkPhase / Mathf.PI);
+                if (halfCycle != _lastFootstepHalfCycle && _smoothedSpeed > 0.35f && _isVisible && !_isCulledClose)
+                {
+                    _lastFootstepHalfCycle = halfCycle;
+                    PlayRemoteFootstep(Mathf.Clamp01(0.32f + walkFactor * 0.25f));
+                }
+            }
+            else if (_smoothedSpeed <= 0.2f)
+            {
+                _lastFootstepHalfCycle = (int)Mathf.Floor(_walkPhase / Mathf.PI);
             }
 
             if (_usingNativeRig && _bones != null && _restCharRot != null)
@@ -996,6 +1026,103 @@ namespace ObraDinnCoop.Sync
             else
             {
                 ApplyFallbackRigAnimation(realNow, walkFactor);
+            }
+        }
+
+        private static void EnsureFootstepAudio()
+        {
+            if (_root == null)
+            {
+                return;
+            }
+            if (_footstepSource == null)
+            {
+                _footstepSource = _root.GetComponent<AudioSource>();
+                if (_footstepSource == null)
+                {
+                    _footstepSource = _root.AddComponent<AudioSource>();
+                }
+                _footstepSource.playOnAwake = false;
+                _footstepSource.loop = false;
+                _footstepSource.spatialBlend = 1.0f;
+                _footstepSource.rolloffMode = AudioRolloffMode.Linear;
+                _footstepSource.minDistance = 1.5f;
+                _footstepSource.maxDistance = 18.0f;
+                _footstepSource.dopplerLevel = 0f;
+            }
+            if (_triedFootstepClips)
+            {
+                return;
+            }
+            _triedFootstepClips = true;
+            try
+            {
+                Player pl = Player.instance;
+                if (pl == null)
+                {
+                    _triedFootstepClips = false;
+                    return;
+                }
+                Strider strider = pl.GetComponent<Strider>();
+                if (strider == null || strider.surfaceSpecs == null || strider.surfaceSpecs.Count == 0)
+                {
+                    _triedFootstepClips = false;
+                    return;
+                }
+                List<AudioClip> clips = new List<AudioClip>();
+                Strider.SurfaceSpec preferred = null;
+                for (int i = 0; i < strider.surfaceSpecs.Count; i++)
+                {
+                    Strider.SurfaceSpec sp = strider.surfaceSpecs[i];
+                    if (sp != null && sp.stepClips != null && sp.stepClips.Count > 0)
+                    {
+                        if (string.Equals(sp.id, "default", StringComparison.OrdinalIgnoreCase))
+                        {
+                            preferred = sp;
+                            break;
+                        }
+                        if (preferred == null)
+                        {
+                            preferred = sp;
+                        }
+                    }
+                }
+                if (preferred != null && preferred.stepClips != null)
+                {
+                    for (int i = 0; i < preferred.stepClips.Count; i++)
+                    {
+                        if (preferred.stepClips[i] != null) clips.Add(preferred.stepClips[i]);
+                    }
+                }
+                if (clips.Count > 0)
+                {
+                    _footstepClips = clips.ToArray();
+                    Plugin.LogInfo("RemotePlayerPuppet: acquired " + _footstepClips.Length + " spatial footstep clip(s).");
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void PlayRemoteFootstep(float volume)
+        {
+            EnsureFootstepAudio();
+            if (_footstepSource == null || _footstepClips == null || _footstepClips.Length == 0)
+            {
+                return;
+            }
+            try
+            {
+                AudioClip clip = _footstepClips[UnityEngine.Random.Range(0, _footstepClips.Length)];
+                if (clip != null)
+                {
+                    _footstepSource.pitch = UnityEngine.Random.Range(0.92f, 1.08f);
+                    _footstepSource.PlayOneShot(clip, volume);
+                }
+            }
+            catch
+            {
             }
         }
 
