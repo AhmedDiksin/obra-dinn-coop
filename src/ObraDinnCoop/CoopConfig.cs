@@ -21,6 +21,7 @@ namespace ObraDinnCoop
         public static string Nick { get; private set; }
         /// <summary>--coop-steam=0|1; null when not given.</summary>
         public static bool? SteamOverride { get; private set; }
+        public static bool UncapFrameRate = true;
         public static int ResWidth { get; private set; }
         public static int ResHeight { get; private set; }
 

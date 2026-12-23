@@ -258,6 +258,10 @@ namespace ObraDinnCoop.Sync
             {
                 ApplyConfiguredResolution();
             }
+            else
+            {
+                ApplyFrameRateFromCommandLine();
+            }
             if (ShouldPreventCursorLock)
             {
                 Cursor.lockState = CursorLockMode.None;
@@ -1128,7 +1132,7 @@ namespace ObraDinnCoop.Sync
             ApplyFrameRateFromCommandLine();
         }
 
-        private static void ApplyFrameRateFromCommandLine()
+        public static void ApplyFrameRateFromCommandLine()
         {
             if (CommandLine._30fps)
             {
@@ -1150,11 +1154,18 @@ namespace ObraDinnCoop.Sync
                 QualitySettings.vSyncCount = 1;
                 Application.targetFrameRate = -1;
             }
+            else if (CoopConfig.UncapFrameRate && !CoopConfig.IsTestMode)
+            {
+                QualitySettings.vSyncCount = 0;
+                Application.targetFrameRate = -1;
+            }
             else
             {
                 QualitySettings.vSyncCount = 0;
                 Application.targetFrameRate = 60;
             }
+            Plugin.LogInfo(string.Format("Frame rate configured: targetFrameRate={0}, vSyncCount={1}",
+                Application.targetFrameRate, QualitySettings.vSyncCount));
         }
 
         [HarmonyPatch(typeof(PreUpdater), "OnApplicationFocus", new Type[] { typeof(bool) })]
@@ -1194,6 +1205,14 @@ namespace ObraDinnCoop.Sync
                 }
                 ApplyConfiguredResolution();
                 return false;
+            }
+
+            private static void Postfix()
+            {
+                if (!CoopConfig.HasResOverride)
+                {
+                    ApplyFrameRateFromCommandLine();
+                }
             }
         }
 

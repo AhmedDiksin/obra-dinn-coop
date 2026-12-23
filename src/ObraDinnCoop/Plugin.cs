@@ -50,6 +50,8 @@ namespace ObraDinnCoop
             PatchModule(typeof(FocusAndInput), "FocusAndInput");
 
             SaveIsolation.Initialize();
+            CoopConfig.UncapFrameRate = Config.Bind("Graphics", "UncapFrameRate", true,
+                "Uncap frame rate (overrides the game's default 60 FPS cap for high-refresh monitors). Explicit -30fps/-60fps/-syncfps/-freefps launch flags still take priority.").Value;
             FocusAndInput.Initialize();
             FlightRecorder.Initialize(CoopConfig.AutoHostPort > 0 ? "host" : (CoopConfig.AutoJoinPort > 0 ? "client" : "solo"));
             SessionManager.Initialize();
