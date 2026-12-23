@@ -5,6 +5,7 @@ using BepInEx.Logging;
 using HarmonyLib;
 using ObraDinnCoop.Bridge;
 using ObraDinnCoop.Net;
+using ObraDinnCoop.Steam;
 using ObraDinnCoop.Sync;
 using ObraDinnCoop.UI;
 using UnityEngine;
@@ -52,6 +53,10 @@ namespace ObraDinnCoop
             FocusAndInput.Initialize();
             FlightRecorder.Initialize(CoopConfig.AutoHostPort > 0 ? "host" : (CoopConfig.AutoJoinPort > 0 ? "client" : "solo"));
             SessionManager.Initialize();
+            // Test instances stay off Steam unless asked, so automated runs never touch the real account.
+            bool steamEnabled = Config.Bind("Steam", "Enabled", true,
+                "Connect to Steam (as AppID 480 \"Spacewar\") for lobbies, invites and relayed play. Set to false to use direct IP only.").Value;
+            SteamService.Initialize(CoopConfig.SteamOverride ?? (steamEnabled && !CoopConfig.IsTestMode));
 
             if (CoopConfig.BridgePort > 0)
             {
@@ -120,6 +125,15 @@ namespace ObraDinnCoop
 
         internal static void PumpFrame()
         {
+            try
+            {
+                SteamService.Tick();
+            }
+            catch (Exception ex)
+            {
+                LogError("SteamService.Tick failed: " + ex);
+            }
+
             try
             {
                 SessionManager.Tick();
@@ -276,6 +290,14 @@ namespace ObraDinnCoop
             try
             {
                 SessionManager.Disconnect();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                SteamService.Shutdown();
             }
             catch
             {

@@ -19,8 +19,10 @@ namespace ObraDinnCoop.Net
         int LocalPort { get; }
         IPEndPoint PeerEndPoint { get; }
 
-        void StartHost(int port);
-        void StartClient(string host, int port);
+        /// <summary>"udp" or "steam".</summary>
+        string Kind { get; }
+        string DescribePeer(IPEndPoint peer);
+
         void Stop();
 
         void Send(MsgType msgType, byte[] payload, bool reliable);

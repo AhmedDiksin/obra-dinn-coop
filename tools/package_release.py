@@ -2,7 +2,7 @@
 """Package a spoiler-free release zip for obra-dinn-coop.
 
 Usage:
-    python3.12.exe tools/package_release.py [--version 0.1.0] [--build] [--out-dir local/dist]
+    python3.12.exe tools/package_release.py [--version 0.2.0] [--build] [--out-dir local/dist]
 """
 
 from __future__ import annotations
@@ -34,16 +34,31 @@ def build_readme_txt(version: str) -> str:
         "1. Own a legitimate PC copy of Return of the Obra Dinn (tested on v1.2.122).\n"
         "2. Install BepInEx 5 win_x86 (32-bit, tested with v5.4.23.6) into the game\n"
         "   folder and launch the game once so BepInEx initializes.\n"
-        "3. Extract this zip into your game folder so the DLL is placed at:\n"
+        "3. Extract this zip into your game folder so these files are placed at:\n"
         "     BepInEx/plugins/ObraDinnCoop.dll\n"
+        "     BepInEx/plugins/steam_api_coop.dll   (Valve's Steamworks library)\n"
         "4. Launch the game normally.\n"
         "\n"
         "Optional launch arguments:\n"
         "  --coop-save-dir=<path>      Use an isolated save folder for co-op play.\n"
         "  --coop-bridge-port=<port>   Disabled by default (0). Only for automated QA.\n"
         "\n"
-        "HOW TO PLAY\n"
-        "-----------\n"
+        "HOW TO PLAY OVER STEAM\n"
+        "----------------------\n"
+        "Both players need Steam running and logged in, and this mod installed at the\n"
+        "same version. No IP addresses or port forwarding.\n"
+        "\n"
+        "1. Both players start the game first. Steam shows you as playing \"Spacewar\".\n"
+        "2. Host:  press F8 and click INVITE next to your friend.\n"
+        "3. Guest: press F8 and click JOIN (or accept the invite in Steam chat).\n"
+        "\n"
+        "Start the game BEFORE accepting. If it is closed, Steam opens the real Spacewar.\n"
+        "If invites fail: the host clicks COPY LOBBY CODE, the guest pastes it into\n"
+        "JOIN IP and clicks JOIN.\n"
+        "To turn Steam off: BepInEx/config/com.obra-dinn-coop.mod.cfg, Enabled = false.\n"
+        "\n"
+        "HOW TO PLAY OVER DIRECT IP\n"
+        "--------------------------\n"
         "Host:  Press F8, enter your nickname and UDP port (default 27777), click HOST.\n"
         "Guest: Press F8, enter the Host IP and UDP port (default 27777), click JOIN.\n"
         "\n"
@@ -104,9 +119,6 @@ def verify_dll_assembly_refs(dll_path: Path, config: dict) -> None:
             r"C:\Program Files (x86)\Mono\bin\monodis.exe",
         ],
     )
-    if not monodis:
-        raise RuntimeError("monodis.exe not found; cannot verify assembly references.")
-
     ok, ref_out = build_mod.check_assembly_refs(monodis, dll_path)
     if not ok:
         raise RuntimeError(ref_out)
@@ -127,7 +139,7 @@ def verify_dll_assembly_refs(dll_path: Path, config: dict) -> None:
     if bad_refs:
         raise RuntimeError(f"Release DLL contains forbidden .NET 4.x references: {bad_refs}\n{ref_out}")
 
-    print("OK: monodis --assemblyref verified (mscorlib 2.0.0.0, no .NET 4.x refs)")
+    print("OK: assembly references verified (mscorlib 2.0.0.0, no .NET 4.x refs)")
 
 
 def sha256_file(path: Path) -> str:
@@ -140,7 +152,7 @@ def sha256_file(path: Path) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Package a spoiler-free obra-dinn-coop release zip")
-    parser.add_argument("--version", default="0.1.0", help="Release version string (default: 0.1.0)")
+    parser.add_argument("--version", default="0.2.0", help="Release version string (default: 0.2.0)")
     parser.add_argument("--build", action="store_true", help="Run tools/build.py --no-deploy first")
     parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "local" / "dist", help="Output directory")
     parser.add_argument("--config", type=Path, default=REPO_ROOT / "local" / "config.json")
@@ -179,9 +191,11 @@ def main() -> int:
     readme_bytes = build_readme_txt(args.version).replace("\r\n", "\n").encode("utf-8")
     license_bytes = license_path.read_bytes()
     dll_bytes = dll_path.read_bytes()
+    steam_bytes = build_mod.ensure_steam_dll().read_bytes()
 
     entries = [
         ("BepInEx/plugins/ObraDinnCoop.dll", dll_bytes),
+        (f"BepInEx/plugins/{build_mod.STEAM_DLL_NAME}", steam_bytes),
         ("LICENSE.txt", license_bytes),
         ("README.txt", readme_bytes),
     ]
@@ -201,8 +215,8 @@ def main() -> int:
     print("\nManifest:")
     with zipfile.ZipFile(zip_path, mode="r") as zf:
         infos = zf.infolist()
-        if len(infos) != 3:
-            raise RuntimeError(f"Expected exactly 3 zip entries, found {len(infos)}")
+        if len(infos) != len(entries):
+            raise RuntimeError(f"Expected exactly {len(entries)} zip entries, found {len(infos)}")
         for info in infos:
             print(
                 f"  {info.filename:36s}  uncompressed={info.file_size:8d}  compressed={info.compress_size:8d}"

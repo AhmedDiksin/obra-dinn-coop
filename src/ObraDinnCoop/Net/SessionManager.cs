@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Text;
+using ObraDinnCoop.Steam;
 using ObraDinnCoop.Sync;
 using UnityEngine;
 
@@ -58,6 +59,7 @@ namespace ObraDinnCoop.Net
         public static string PeerNick { get { return _peerNick; } }
         public static string LastError { get { return _lastError; } }
         public static int LocalPort { get { return _transport != null ? _transport.LocalPort : 0; } }
+        public static string TransportKind { get { return _transport != null ? _transport.Kind : string.Empty; } }
         public static double RttMs { get { return _transport != null ? _transport.RttMs : 0.0; } }
         public static uint TransitionEpoch { get { return _transitionEpoch; } set { _transitionEpoch = value; } }
         public static uint FateRevision { get { return _fateRevision; } set { _fateRevision = value; } }
@@ -69,6 +71,12 @@ namespace ObraDinnCoop.Net
             new System.Random().NextBytes(idBytes);
             _sessionClientId = BitConverter.ToUInt32(idBytes, 0);
             if (_sessionClientId == 0) _sessionClientId = 1;
+
+            SteamService.OnReady += HandleSteamReady;
+            SteamService.OnLobbyJoined += HandleSteamLobbyJoined;
+            SteamService.OnLobbyFailed += HandleSteamLobbyFailed;
+            SteamService.OnMemberLeft += HandleSteamMemberLeft;
+            SteamService.OnJoinRequested += JoinSteam;
 
             if (CoopConfig.AutoHostPort > 0)
             {
@@ -89,12 +97,7 @@ namespace ObraDinnCoop.Net
                 UdpTransport udp = new UdpTransport();
                 udp.StartHost(port);
                 _transport = udp;
-                _state = SessionState.Hosting;
-                _localPlayerId = 1;
-                _peerPlayerId = 0;
-                _peerNick = string.Empty;
-                SaveIsolation.IsGuestConnected = false;
-                FlightRecorder.SetRole("host");
+                BeginHosting();
                 FlightRecorder.Record("coop.host", new Dictionary<string, object> { { "port", udp.LocalPort } });
             }
             catch (Exception ex)
@@ -114,13 +117,7 @@ namespace ObraDinnCoop.Net
                 UdpTransport udp = new UdpTransport();
                 udp.StartClient(host, port);
                 _transport = udp;
-                _state = SessionState.Connecting;
-                _localPlayerId = 0;
-                _peerPlayerId = 1;
-                _peerNick = string.Empty;
-                _lastHelloSentAt = -100.0;
-                SaveIsolation.IsGuestConnected = true;
-                FlightRecorder.SetRole("client");
+                BeginConnecting();
                 FlightRecorder.Record("coop.join", new Dictionary<string, object> { { "host", host }, { "port", port } });
                 SendHello(Time.realtimeSinceStartup);
             }
@@ -130,6 +127,109 @@ namespace ObraDinnCoop.Net
                 _state = SessionState.Disconnected;
                 SaveIsolation.IsGuestConnected = false;
                 Plugin.LogError("SessionManager.Join failed: " + ex);
+            }
+        }
+
+        /// <summary>Opens a friends-only Steam lobby and accepts whoever joins it.</summary>
+        public static void HostSteam()
+        {
+            if (!CheckSteamReady())
+            {
+                return;
+            }
+            Disconnect();
+            _lastError = string.Empty;
+            SteamTransport steam = new SteamTransport();
+            steam.StartHost();
+            _transport = steam;
+            BeginHosting();
+            FlightRecorder.Record("coop.host", new Dictionary<string, object> { { "transport", "steam" } });
+            SteamService.HostLobby();
+        }
+
+        /// <summary>Joins a Steam lobby. The transport starts once Steam confirms the lobby and names its host.</summary>
+        public static void JoinSteam(ulong lobby)
+        {
+            if (!CheckSteamReady())
+            {
+                return;
+            }
+            Disconnect();
+            _lastError = string.Empty;
+            BeginConnecting();
+            FlightRecorder.Record("coop.join", new Dictionary<string, object> { { "transport", "steam" } });
+            SteamService.JoinLobby(lobby);
+        }
+
+        private static bool CheckSteamReady()
+        {
+            if (SteamService.IsReady)
+            {
+                return true;
+            }
+            _lastError = string.IsNullOrEmpty(SteamService.Error) ? "Steam is not ready yet" : SteamService.Error;
+            return false;
+        }
+
+        private static void BeginHosting()
+        {
+            _state = SessionState.Hosting;
+            _localPlayerId = 1;
+            _peerPlayerId = 0;
+            _peerNick = string.Empty;
+            SaveIsolation.IsGuestConnected = false;
+            FlightRecorder.SetRole("host");
+        }
+
+        private static void BeginConnecting()
+        {
+            _state = SessionState.Connecting;
+            _localPlayerId = 0;
+            _peerPlayerId = 1;
+            _peerNick = string.Empty;
+            _lastHelloSentAt = -100.0;
+            SaveIsolation.IsGuestConnected = true;
+            FlightRecorder.SetRole("client");
+        }
+
+        private static void HandleSteamReady()
+        {
+            // Use the Steam name unless the player picked one.
+            string persona = SteamService.PersonaName;
+            if (CoopConfig.Nick == CoopConfig.DefaultNick && !string.IsNullOrEmpty(persona))
+            {
+                CoopConfig.SetNick(persona.Length > 24 ? persona.Substring(0, 24) : persona);
+            }
+        }
+
+        private static void HandleSteamLobbyJoined(ulong hostId)
+        {
+            SteamTransport steam = new SteamTransport();
+            steam.StartClient(hostId);
+            _transport = steam;
+            SendHello(Time.realtimeSinceStartup);
+        }
+
+        private static void HandleSteamLobbyFailed(string reason)
+        {
+            Disconnect();
+            _lastError = reason;
+        }
+
+        private static void HandleSteamMemberLeft(ulong user)
+        {
+            // Steam reports this at once, including when the partner's game crashed, so there is no 10 s wait.
+            if (IsHost)
+            {
+                if (_activePeerEndPoint != null && SteamTransport.ToSteamId(_activePeerEndPoint) == user)
+                {
+                    HandleDisconnect(_activePeerEndPoint);
+                }
+            }
+            else
+            {
+                _lastError = "The host left";
+                HandleDisconnect(null);
             }
         }
 
@@ -158,6 +258,7 @@ namespace ObraDinnCoop.Net
                 }
                 _transport = null;
             }
+            SteamService.LeaveLobby();
 
             bool wasConnected = _state == SessionState.Connected;
             _state = SessionState.Disconnected;
@@ -207,11 +308,12 @@ namespace ObraDinnCoop.Net
             {
                 if (IsHost && _activePeerEndPoint != null && timedOut != null && !timedOut.Equals(_activePeerEndPoint))
                 {
-                    Plugin.LogInfo("Ignoring stale timeout from previous peer endpoint: " + timedOut);
+                    Plugin.LogInfo("Ignoring stale timeout from previous peer endpoint: " + transport.DescribePeer(timedOut));
                     continue;
                 }
-                Plugin.LogWarning("Peer timed out: " + timedOut);
-                FlightRecorder.Record("coop.timeout", new Dictionary<string, object> { { "peer", timedOut.ToString() } });
+                string peer = transport.DescribePeer(timedOut);
+                Plugin.LogWarning("Peer timed out: " + peer);
+                FlightRecorder.Record("coop.timeout", new Dictionary<string, object> { { "peer", peer } });
                 if (_state == SessionState.Connected)
                 {
                     string oldNick = _peerNick;
@@ -222,6 +324,7 @@ namespace ObraDinnCoop.Net
                     if (!IsHost)
                     {
                         SaveIsolation.IsGuestConnected = false;
+                        SteamService.LeaveLobby();
                     }
                     if (OnPeerDisconnected != null)
                     {
@@ -463,7 +566,7 @@ namespace ObraDinnCoop.Net
         {
             if (IsHost && _activePeerEndPoint != null && remote != null && !remote.Equals(_activePeerEndPoint))
             {
-                Plugin.LogInfo("Ignoring stale disconnect from previous peer endpoint: " + remote);
+                Plugin.LogInfo("Ignoring stale disconnect from previous peer endpoint: " + _transport.DescribePeer(remote));
                 return;
             }
             string oldPeer = _peerNick;
@@ -484,6 +587,7 @@ namespace ObraDinnCoop.Net
                     _transport.Dispose();
                     _transport = null;
                 }
+                SteamService.LeaveLobby();
             }
             FlightRecorder.Record("coop.peer_disconnected", new Dictionary<string, object> { { "peerNick", oldPeer } });
             if (OnPeerDisconnected != null)
@@ -570,6 +674,7 @@ namespace ObraDinnCoop.Net
             d["peerNick"] = _peerNick;
             d["localPlayerId"] = (int)_localPlayerId;
             d["peerPlayerId"] = (int)_peerPlayerId;
+            d["transport"] = TransportKind;
             d["localPort"] = LocalPort;
             d["rttMs"] = Math.Round(RttMs, 2);
             d["transitionEpoch"] = (int)_transitionEpoch;

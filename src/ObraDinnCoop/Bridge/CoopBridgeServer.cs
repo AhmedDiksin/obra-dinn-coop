@@ -8,6 +8,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using ObraDinnCoop.Net;
+using ObraDinnCoop.Steam;
 using ObraDinnCoop.Sync;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -654,6 +655,40 @@ namespace ObraDinnCoop.Bridge
                 string nick = SimpleJson.GetString(p, "nick", null);
                 if (!string.IsNullOrEmpty(nick)) CoopConfig.SetNick(nick);
                 SessionManager.Join(host, port);
+                return SessionManager.GetStatusDictionary();
+            });
+
+            Register("coop.steamStatus", delegate(Dictionary<string, object> p)
+            {
+                return SteamService.GetStatusDictionary();
+            });
+
+            Register("coop.steamHost", delegate(Dictionary<string, object> p)
+            {
+                SessionManager.HostSteam();
+                return SessionManager.GetStatusDictionary();
+            });
+
+            Register("coop.steamJoin", delegate(Dictionary<string, object> p)
+            {
+                ulong lobby;
+                if (!SteamService.TryParseLobbyId(SimpleJson.GetString(p, "lobby", string.Empty), out lobby))
+                {
+                    throw new ArgumentException("lobby must be a Steam lobby id string");
+                }
+                SessionManager.JoinSteam(lobby);
+                return SessionManager.GetStatusDictionary();
+            });
+
+            Register("coop.steamInvite", delegate(Dictionary<string, object> p)
+            {
+                SteamService.InviteFriend(ulong.Parse(SimpleJson.GetString(p, "friend", "0")));
+                return SteamService.GetStatusDictionary();
+            });
+
+            Register("coop.steamAcceptInvite", delegate(Dictionary<string, object> p)
+            {
+                SteamService.AcceptInvite();
                 return SessionManager.GetStatusDictionary();
             });
 

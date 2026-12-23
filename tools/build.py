@@ -8,16 +8,29 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import glob
+import hashlib
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import urllib.request
+import zipfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# Valve's 32-bit Steamworks SDK 1.64 redistributable, taken from the Steamworks.NET release. It is never
+# committed. The mod loads it under its own name so it cannot be confused with the game's steam_api.dll.
+STEAM_DLL_NAME = "steam_api_coop.dll"
+STEAM_DLL_SHA256 = "fdafb7c65ec7d4182b42bf92cc8671c68e4dc547cc6e613899d2618a47eb65da"
+STEAM_ZIP_URL = (
+    "https://github.com/rlabrecque/Steamworks.NET/releases/download/2025.164.1/"
+    "Steamworks.NET-Standalone_2025.164.1.zip"
+)
+STEAM_ZIP_MEMBER = "Windows-x86/steam_api.dll"
 
 
 def load_config(config_path: Path) -> dict:
@@ -38,6 +51,36 @@ def find_tool(config: dict, config_key: str, exe_names: list[str], fallback_path
     for fb in fallback_paths:
         if Path(fb).is_file():
             return fb
+    return None
+
+
+def ensure_steam_dll() -> Path:
+    """Return the pinned Steam DLL in local/tools, downloading it on first use."""
+    path = REPO_ROOT / "local" / "tools" / STEAM_DLL_NAME
+    if not path.is_file():
+        print(f"Downloading {STEAM_ZIP_URL}")
+        with urllib.request.urlopen(STEAM_ZIP_URL, timeout=60) as resp:
+            archive = zipfile.ZipFile(io.BytesIO(resp.read()))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(archive.read(STEAM_ZIP_MEMBER))
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if digest != STEAM_DLL_SHA256:
+        raise RuntimeError(f"{path} has SHA-256 {digest}, expected {STEAM_DLL_SHA256}")
+    return path
+
+
+def find_dotnet_csc() -> list[str] | None:
+    """Command for the Roslyn compiler inside the newest installed .NET SDK, if any."""
+    dotnet = shutil.which("dotnet")
+    if not dotnet:
+        return None
+    proc = subprocess.run([dotnet, "--list-sdks"], capture_output=True, text=True, check=False)
+    for line in reversed(proc.stdout.splitlines()):
+        m = re.match(r"^(\S+) \[(.+)\]$", line.strip())
+        if m:
+            csc = Path(m.group(2)) / m.group(1) / "Roslyn" / "bincore" / "csc.dll"
+            if csc.is_file():
+                return [dotnet, str(csc)]
     return None
 
 
@@ -87,9 +130,13 @@ def collect_references(instances_dir: Path) -> list[str]:
     return [str(p) for p in refs]
 
 
-def check_assembly_refs(monodis: str, dll_path: Path) -> tuple[bool, str]:
+def check_assembly_refs(monodis: str | None, dll_path: Path) -> tuple[bool, str]:
+    if monodis:
+        cmd = [monodis, "--assemblyref", str(dll_path)]
+    else:
+        cmd = ["dotnet", "run", str(REPO_ROOT / "tools" / "asmrefs.cs"), "--", str(dll_path)]
     proc = subprocess.run(
-        [monodis, "--assemblyref", str(dll_path)],
+        cmd,
         capture_output=True,
         text=True,
         check=False,
@@ -133,7 +180,7 @@ def check_assembly_refs(monodis: str, dll_path: Path) -> tuple[bool, str]:
     return True, output
 
 
-def compile_mcs(mcs: str, output_dll: Path, refs: list[str], sources: list[str]) -> subprocess.CompletedProcess:
+def compile_mcs(mcs: list[str], output_dll: Path, refs: list[str], sources: list[str]) -> subprocess.CompletedProcess:
     output_dll.parent.mkdir(parents=True, exist_ok=True)
     # Use a response file to avoid Windows command-line length limits.
     rsp_path = output_dll.parent / "build.rsp"
@@ -154,7 +201,7 @@ def compile_mcs(mcs: str, output_dll: Path, refs: list[str], sources: list[str])
     rsp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     # Try with -sdk:2 first; fall back cleanly without -sdk:2 if mcs rejects it with -nostdlib.
-    cmd = [mcs, f"@{rsp_path}"]
+    cmd = [*mcs, f"@{rsp_path}"]
     return subprocess.run(cmd, capture_output=True, text=True, check=False)
 
 
@@ -211,9 +258,12 @@ def main() -> int:
         [r"C:\Windows\Microsoft.NET\Framework64\v3.5\csc.exe", r"C:\Windows\Microsoft.NET\Framework\v3.5\csc.exe"],
     )
 
-    if not monodis:
-        print("ERROR: monodis.exe not found; cannot verify assembly references.", file=sys.stderr)
+    dotnet_csc = find_dotnet_csc()
+    if not monodis and not dotnet_csc:
+        print("ERROR: neither monodis nor the .NET SDK found; cannot verify assembly references.", file=sys.stderr)
         return 2
+    # mcs and Roslyn take the same options here.
+    compiler = [mcs] if mcs else dotnet_csc
 
     print(f"Building {len(sources)} source files -> {output_dll}")
     print(f"Using {len(refs)} references from {instances_dir}")
@@ -221,9 +271,9 @@ def main() -> int:
     proc: subprocess.CompletedProcess | None = None
     compiler_used = ""
 
-    if not args.use_csc35 and mcs:
-        compiler_used = mcs
-        proc = compile_mcs(mcs, output_dll, refs, sources)
+    if not args.use_csc35 and compiler:
+        compiler_used = " ".join(compiler)
+        proc = compile_mcs(compiler, output_dll, refs, sources)
         if proc.stdout.strip():
             print(proc.stdout.strip())
         if proc.stderr.strip():
@@ -275,19 +325,21 @@ def main() -> int:
         print("--- monodis --assemblyref ---")
         print(ref_out.strip())
     else:
-        print("ERROR: Neither Mono mcs nor .NET 3.5 csc.exe found.", file=sys.stderr)
+        print("ERROR: No C# compiler found (Mono mcs, .NET SDK or .NET 3.5 csc.exe).", file=sys.stderr)
         return 2
 
     size = output_dll.stat().st_size
     print(f"Built artifact: {output_dll} ({size} bytes)")
 
+    steam_dll = ensure_steam_dll()
     if not args.no_deploy:
         for slot in ("host", "client"):
             plugins_dir = instances_dir / slot / "BepInEx" / "plugins"
             plugins_dir.mkdir(parents=True, exist_ok=True)
             dst = plugins_dir / output_dll.name
             shutil.copy2(output_dll, dst)
-            print(f"Deployed -> {dst}")
+            shutil.copy2(steam_dll, plugins_dir / STEAM_DLL_NAME)
+            print(f"Deployed -> {dst} (+ {STEAM_DLL_NAME})")
 
     return 0
 

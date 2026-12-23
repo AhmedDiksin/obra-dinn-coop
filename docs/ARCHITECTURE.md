@@ -63,8 +63,21 @@ This document defines the technical architecture, authority rules, wire protocol
 ## 4. Networking & Wire Protocol (`src/ObraDinnCoop/Net/`)
 
 ### Transport Abstraction (`ICoopTransport`)
-- Primary implementation: `UdpTransport` using pure `.NET 3.5` `System.Net.Sockets.UdpClient` (zero external DLL dependencies; works on localhost, LAN, Tailscale/ZeroTier, port forwarding, and transparently routes through `coop-anything/tools/chaos` UDP relay).
-- Modular interface allows an optional `ISteamNetworking` (SDK 1.42) relay adapter later without changing protocol or sync code.
+- `ReliableTransport` holds everything above raw datagrams: acks, resends, ordering, fragmentation, pings and timeouts. Subclasses only send and receive datagrams, so both links behave the same.
+- `UdpTransport`: `System.Net.Sockets.UdpClient` (works on localhost, LAN, Tailscale/ZeroTier, port forwarding, and transparently routes through `coop-anything/tools/chaos` UDP relay).
+- `SteamTransport`: `ISteamNetworkingMessages` over Valve's relay. See [Steam](#steam-srcobradinncoopsteam) below.
+
+### Steam (`src/ObraDinnCoop/Steam/`)
+
+- **Own DLL.** The game ships SDK 1.42, which has no `ISteamNetworkingMessages`. `SteamNative` loads SDK 1.64 as `steam_api_coop.dll` by full path and binds the flat C API. The file name must stay unique, because Windows resolves a bare `steam_api` by base name and the game's Steamworks.NET must not bind to our copy.
+- **AppID 480** is set through `SteamAppId`/`SteamGameId` only while `SteamAPI_InitFlat` runs, then restored, because the game initializes its own Steam code later (on the first award or in Settings). Init runs on a worker thread since it can block when the Steam client is stuck.
+- **`SteamService`** owns the lobby, invites and friends list, and raises events. `SessionManager` listens and creates the transport. Lobbies carry `obradinncoop=1` and the protocol version, because AppID 480 is shared by many games.
+- **Peers as endpoints.** `SteamTransport` maps a peer to an `IPEndPoint`: address = Steam account id, port = a random connection id chosen by the guest and sent in front of each datagram (2 bytes, little-endian). A guest who rejoins therefore gets fresh sequence numbers, exactly like a new UDP source port.
+- **Who may talk to us:** the host accepts lobby members only; the guest accepts the lobby owner only.
+- **Leaving:** `LobbyChatUpdate` ends the session at once when a player leaves. A lost connection to Steam's servers alone does not; the 10 s transport timeout decides.
+- **32-bit layout:** the sender identity in `SteamNetworkingMessage_t` is at offset 12 (checked against the real DLL under Proton).
+- **Launch option:** `--coop-steam=0|1`. Test instances (`--coop-save-dir`, `--coop-bridge-port`) keep Steam off unless given `1`.
+- **Known limit:** joining from Steam only works while the game is running; Steam would otherwise start the real Spacewar.
 
 ### Packet Envelope (Little-Endian)
 | Offset | Type | Field | Description |
@@ -171,7 +184,7 @@ This document defines the technical architecture, authority rules, wire protocol
 - **Main-thread queue:** All other methods execute on the Unity main thread (`Update()`), capped at `4` requests per frame, with per-request server-side timeout (`15 s`) and clean UTF-8 error reporting.
 - **Core methods (Slice 2A):**
   - `ping`, `version`, `state`, `events`, `screenshot`
-  - `coop.host`, `coop.join`, `coop.disconnect`, `coop.status`, `coop.chat`, `coop.requestResync`
+  - `coop.host`, `coop.join`, `coop.disconnect`, `coop.status`, `coop.chat`, `coop.requestResync`, `coop.steamStatus`, `coop.steamHost`, `coop.steamJoin`, `coop.steamInvite`, `coop.steamAcceptInvite`
   - `menu.startNewGame`, `menu.continue`
   - `player.listInteractables`, `player.warpTo`, `player.moveTo`, `player.lookAt`, `input.press`, `time.setScale`
 - **Extended methods (registered cleanly by Slice 2B/2C via `CoopBridgeServer.Register(...)`):**
@@ -190,8 +203,13 @@ src/ObraDinnCoop/
   Net/
     ICoopTransport.cs        (Slice 2A)
     Protocol.cs              (Slice 2A)
+    ReliableTransport.cs
     UdpTransport.cs          (Slice 2A)
+    SteamTransport.cs
     SessionManager.cs        (Slice 2A)
+  Steam/
+    SteamNative.cs
+    SteamService.cs
   Bridge/
     CoopBridgeServer.cs      (Slice 2A)
   Sync/
@@ -212,6 +230,9 @@ tools/
   build.py                   (Slice 2A)
   bridge_client.py           (Slice 2A)
   run_qa.py                  (Phase 3)
+  run_steam_qa.py
+  steam_mock/                (test-only Steam DLL)
+  asmrefs.cs                 (assembly reference check without Mono)
   launch_playtest.py         (Phase 4)
   package_release.py         (Phase 5)
 ```

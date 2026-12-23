@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using ObraDinnCoop.Net;
+using ObraDinnCoop.Steam;
 using ObraDinnCoop.Sync;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -59,6 +60,16 @@ namespace ObraDinnCoop.UI
         private static Rect _rectQuickChatSendBtn;
         private static Rect _lastHudStatusRect;
 
+        private struct SteamButtonHit
+        {
+            public Rect Area;
+            public Action Action;
+        }
+
+        // Steam buttons drawn this pass, so synthetic clicks can reach a list of varying length.
+        private static readonly List<SteamButtonHit> _steamButtons = new List<SteamButtonHit>();
+        private static Vector2 _friendsScroll = Vector2.zero;
+
         private static readonly object _synthLock = new object();
         private static readonly Queue<SyntheticClick> _pendingClicks = new Queue<SyntheticClick>();
         private static readonly Queue<string> _pendingTypeText = new Queue<string>();
@@ -67,7 +78,7 @@ namespace ObraDinnCoop.UI
         private static string _hostPortText = "27777";
         private static string _joinIpText = "127.0.0.1";
         private static string _joinPortText = "27777";
-        private static string _nickText = "Inspector";
+        private static string _nickText = CoopConfig.DefaultNick;
         private static string _chatDraft = string.Empty;
         private static Vector2 _chatScroll = Vector2.zero;
 
@@ -162,7 +173,7 @@ namespace ObraDinnCoop.UI
                 return;
             }
             _initialized = true;
-            _nickText = string.IsNullOrEmpty(CoopConfig.Nick) ? "Inspector" : CoopConfig.Nick;
+            _nickText = string.IsNullOrEmpty(CoopConfig.Nick) ? CoopConfig.DefaultNick : CoopConfig.Nick;
 
             SessionManager.OnPeerConnected += HandlePeerConnected;
             SessionManager.OnPeerDisconnected += HandlePeerDisconnected;
@@ -171,6 +182,10 @@ namespace ObraDinnCoop.UI
             WorldSync.OnToast += AddToast;
             BookSync.OnToast += AddToast;
             MemorySync.OnToast += AddToast;
+            SteamService.OnReady += HandleSteamReady;
+            SteamService.OnInviteReceived += HandleSteamInvite;
+            SteamService.OnLobbyHosted += HandleSteamHosted;
+            SteamService.OnLobbyFailed += AddToast;
         }
 
         public static void Shutdown()
@@ -188,6 +203,10 @@ namespace ObraDinnCoop.UI
             WorldSync.OnToast -= AddToast;
             BookSync.OnToast -= AddToast;
             MemorySync.OnToast -= AddToast;
+            SteamService.OnReady -= HandleSteamReady;
+            SteamService.OnInviteReceived -= HandleSteamInvite;
+            SteamService.OnLobbyHosted -= HandleSteamHosted;
+            SteamService.OnLobbyFailed -= AddToast;
 
             _panelOpen = false;
             _chatOpen = false;
@@ -237,7 +256,7 @@ namespace ObraDinnCoop.UI
                 _panelOpen = !_panelOpen;
                 if (_panelOpen)
                 {
-                    _nickText = string.IsNullOrEmpty(CoopConfig.Nick) ? "Inspector" : CoopConfig.Nick;
+                    _nickText = string.IsNullOrEmpty(CoopConfig.Nick) ? CoopConfig.DefaultNick : CoopConfig.Nick;
                     _syntheticFocusedField = "panelChat";
                     _pendingFocusControl = "ObraDinnCoop_PanelChat";
                 }
@@ -670,7 +689,7 @@ namespace ObraDinnCoop.UI
             float panelX = Screen.height <= 480 ? 12f : 16f;
             float panelY = Screen.height <= 480 ? 10f : 16f;
             float w = Mathf.Min(360f, Screen.width - panelX * 2f);
-            float h = Mathf.Min(480f, Screen.height - panelY * 2f);
+            float h = Mathf.Min(SteamService.State == SteamState.Off ? 480f : 540f, Screen.height - panelY * 2f);
             Rect r = new Rect(panelX, panelY, w, h);
             _rectPanel = r;
             DrawBorderedBox(r, _texBg, _texCream, 1f);
@@ -724,6 +743,11 @@ namespace ObraDinnCoop.UI
                 CoopConfig.SetNick(_nickText);
             }
             y += 28f;
+
+            if (SteamService.State != SteamState.Off)
+            {
+                y = DrawSteamRows(x, y, innerW);
+            }
 
             // Host row
             GUI.Label(new Rect(x, y + 2f, 76f, 20f), "HOST PORT:", _styleLabel);
@@ -796,7 +820,8 @@ namespace ObraDinnCoop.UI
                 string role = SessionManager.IsHost ? "Host" : "Guest";
                 int rtt = (int)Math.Round(SessionManager.RttMs);
                 GUI.Label(new Rect(x, y, innerW, 18f),
-                    string.Format("ROLE: {0}  |  PORT: {1}  |  RTT: {2} ms", role, SessionManager.LocalPort, rtt), _styleLabel);
+                    string.Format("ROLE: {0}  |  {1}  |  RTT: {2} ms", role,
+                        SessionManager.TransportKind == "steam" ? "STEAM" : "PORT: " + SessionManager.LocalPort, rtt), _styleLabel);
                 y += 18f;
 
                 string peerNick = string.IsNullOrEmpty(SessionManager.PeerNick) ? "Partner" : SessionManager.PeerNick;
@@ -823,6 +848,14 @@ namespace ObraDinnCoop.UI
 
             DrawHLine(x, y, innerW);
             y += 6f;
+
+            if (SteamService.IsReady && !SessionManager.IsConnected)
+            {
+                // Nobody to chat with yet, so the space lists who can be invited or joined.
+                DrawFriendList(x, y, innerW, r.yMax - y - 32f);
+                GUI.Label(new Rect(x, r.yMax - 26f, innerW, 18f), "F8 Menu | F9 HUD | G/L3 Ping | T Chat | Esc", _styleLabelMuted);
+                return;
+            }
 
             // Chat log
             GUI.Label(new Rect(x, y, innerW, 18f), "CHAT", _styleLabelBold);
@@ -872,6 +905,167 @@ namespace ObraDinnCoop.UI
             GUI.Label(new Rect(x, y, innerW, 18f), "F8 Menu | F9 HUD | G/L3 Ping | T Chat | Esc", _styleLabelMuted);
         }
 
+        private static float DrawSteamRows(float x, float y, float innerW)
+        {
+            if (Event.current != null && Event.current.type == EventType.Repaint)
+            {
+                _steamButtons.Clear();
+            }
+
+            GUI.Label(new Rect(x, y + 2f, 76f, 20f), "STEAM:", _styleLabel);
+            Rect main = new Rect(x + 78f, y, innerW - 78f, 22f);
+            float halfW = (main.width - 8f) * 0.5f;
+            Rect left = new Rect(main.x, y, halfW, 22f);
+            Rect right = new Rect(main.x + halfW + 8f, y, halfW, 22f);
+
+            if (SteamService.State == SteamState.Starting)
+            {
+                GUI.Label(new Rect(main.x, y + 2f, main.width, 20f), "Connecting to Steam...", _styleLabelMuted);
+            }
+            else if (SteamService.State == SteamState.Failed)
+            {
+                GUI.Label(new Rect(main.x, y + 2f, main.width - 66f, 20f), SteamService.Error, _styleLabelMuted);
+                SteamButton(new Rect(main.xMax - 60f, y, 60f, 22f), "RETRY", SteamService.Retry);
+            }
+            else if (SteamService.HasInvite && !SessionManager.IsConnected)
+            {
+                SteamButton(new Rect(main.x, y, main.width - 34f, 22f), "JOIN " + SteamService.InviteFrom, SteamService.AcceptInvite);
+                SteamButton(new Rect(main.xMax - 28f, y, 28f, 22f), "X", SteamService.ClearInvite);
+            }
+            else if (SteamService.IsBusy)
+            {
+                GUI.Label(new Rect(main.x, y + 2f, main.width, 20f), "Waiting for Steam...", _styleLabelMuted);
+            }
+            else if (SteamService.IsHostingLobby)
+            {
+                if (SteamService.CanUseOverlay)
+                {
+                    SteamButton(left, "INVITE...", SteamService.OpenInviteOverlay);
+                    SteamButton(right, "COPY CODE", CopyLobbyCode);
+                }
+                else
+                {
+                    SteamButton(main, "COPY LOBBY CODE", CopyLobbyCode);
+                }
+            }
+            else if (SteamService.IsInLobby)
+            {
+                GUI.Label(new Rect(main.x, y + 2f, main.width, 20f), "In a friend's lobby", _styleLabelMuted);
+            }
+            else
+            {
+                SteamButton(main, "HOST ON STEAM", DoSteamHost);
+            }
+            return y + 28f;
+        }
+
+        private static void DrawFriendList(float x, float y, float innerW, float height)
+        {
+            GUI.Label(new Rect(x, y, innerW, 18f), "STEAM FRIENDS ONLINE", _styleLabelBold);
+            y += 20f;
+            height = Math.Max(48f, height - 20f);
+            Rect outer = new Rect(x, y, innerW, height);
+            DrawBorderedBox(outer, _texInputBg, _texCream, 1f);
+
+            List<SteamFriend> friends = SteamService.GetOnlineFriends();
+            if (friends.Count == 0)
+            {
+                GUI.Label(new Rect(x + 6f, y + 4f, innerW - 12f, 22f), "No friends online.", _styleLabelMuted);
+                return;
+            }
+
+            const float rowH = 24f;
+            Rect view = new Rect(outer.x + 2f, outer.y + 2f, innerW - 4f, height - 4f);
+            float rowW = view.width - 18f;
+            _friendsScroll = GUI.BeginScrollView(view, _friendsScroll, new Rect(0f, 0f, rowW, Math.Max(view.height - 2f, friends.Count * rowH)));
+            for (int i = 0; i < friends.Count; i++)
+            {
+                SteamFriend f = friends[i];
+                float rowY = i * rowH;
+                GUI.Label(new Rect(4f, rowY + 1f, rowW - 76f, 22f), f.Name, f.InSpacewar ? _styleLabel : _styleLabelMuted);
+                Rect btn = new Rect(rowW - 66f, rowY + 1f, 64f, 21f);
+                // Synthetic clicks use screen coordinates; rows scrolled out of view are not clickable.
+                Rect hit = new Rect(btn.x + view.x - _friendsScroll.x, btn.y + view.y - _friendsScroll.y, btn.width, btn.height);
+                bool visible = hit.y >= view.y && hit.yMax <= view.yMax;
+                if (f.Lobby != 0 && !SessionManager.IsHost)
+                {
+                    SteamButton(btn, hit, visible, "JOIN", delegate { DoSteamJoin(f); });
+                }
+                else
+                {
+                    SteamButton(btn, hit, visible, "INVITE", delegate { DoSteamInvite(f); });
+                }
+            }
+            GUI.EndScrollView();
+        }
+
+        private static void SteamButton(Rect r, string label, Action action)
+        {
+            SteamButton(r, r, true, label, action);
+        }
+
+        private static void SteamButton(Rect r, Rect screenRect, bool visible, string label, Action action)
+        {
+            if (visible && Event.current != null && Event.current.type == EventType.Repaint)
+            {
+                SteamButtonHit hit = new SteamButtonHit();
+                hit.Area = screenRect;
+                hit.Action = action;
+                _steamButtons.Add(hit);
+            }
+            if (GUI.Button(r, label, _styleButton))
+            {
+                action();
+            }
+        }
+
+        private static void DoSteamHost()
+        {
+            CoopConfig.SetNick(_nickText);
+            SessionManager.HostSteam();
+        }
+
+        private static void DoSteamJoin(SteamFriend f)
+        {
+            CoopConfig.SetNick(_nickText);
+            SessionManager.JoinSteam(f.Lobby);
+            AddToast("Joining " + f.Name + "...");
+        }
+
+        private static void DoSteamInvite(SteamFriend f)
+        {
+            if (!SteamService.IsHostingLobby && !SteamService.IsBusy)
+            {
+                DoSteamHost();
+            }
+            SteamService.InviteFriend(f.Id);
+            AddToast("Invited " + f.Name + ".");
+        }
+
+        private static void CopyLobbyCode()
+        {
+            GUIUtility.systemCopyBuffer = SteamService.LobbyId.ToString();
+            AddToast("Lobby code copied. Your friend can paste it into JOIN IP.");
+        }
+
+        private static void HandleSteamReady()
+        {
+            if (_nickText == CoopConfig.DefaultNick)
+            {
+                _nickText = CoopConfig.Nick;
+            }
+        }
+
+        private static void HandleSteamHosted()
+        {
+            AddToast("Steam lobby open. Invite a friend from the F8 menu.");
+        }
+
+        private static void HandleSteamInvite(string friend)
+        {
+            AddToast(friend + " invited you. Press F8 to join.");
+        }
+
         private static void DoHost()
         {
             CoopConfig.SetNick(_nickText);
@@ -887,6 +1081,13 @@ namespace ObraDinnCoop.UI
             int port = ParsePort(_joinPortText, 27777);
             _joinPortText = port.ToString();
             string ip = string.IsNullOrEmpty(_joinIpText) ? "127.0.0.1" : _joinIpText.Trim();
+            ulong lobby;
+            if (SteamService.TryParseLobbyId(ip, out lobby))
+            {
+                SessionManager.JoinSteam(lobby);
+                AddToast("Joining Steam lobby...");
+                return;
+            }
             SessionManager.Join(ip, port);
             AddToast("Joining " + ip + ":" + port + "...");
         }
@@ -988,6 +1189,17 @@ namespace ObraDinnCoop.UI
 
             if (_panelOpen)
             {
+                if (SteamService.State != SteamState.Off)
+                {
+                    for (int i = 0; i < _steamButtons.Count; i++)
+                    {
+                        if (_steamButtons[i].Area.Contains(pt))
+                        {
+                            _steamButtons[i].Action();
+                            return;
+                        }
+                    }
+                }
                 if (_rectHostBtn.Contains(pt))
                 {
                     DoHost();

@@ -8,9 +8,10 @@ namespace ObraDinnCoop
     {
         public const string PluginGuid = "com.obra-dinn-coop.mod";
         public const string PluginName = "Obra Dinn Co-op";
-        public const string PluginVersion = "0.1.0";
+        public const string PluginVersion = "0.2.0";
         public const string ExpectedGameVersion = "1.2.122";
         public const byte ProtocolVersion = 1;
+        public const string DefaultNick = "Inspector";
 
         public static int BridgePort { get; private set; }
         public static string SaveDir { get; private set; }
@@ -18,6 +19,8 @@ namespace ObraDinnCoop
         public static string AutoJoinHost { get; private set; }
         public static int AutoJoinPort { get; private set; }
         public static string Nick { get; private set; }
+        /// <summary>--coop-steam=0|1; null when not given.</summary>
+        public static bool? SteamOverride { get; private set; }
         public static int ResWidth { get; private set; }
         public static int ResHeight { get; private set; }
 
@@ -112,6 +115,10 @@ namespace ObraDinnCoop
                         Nick = val.Trim();
                     }
                 }
+                else if (TryGetArgValue(arg, "--coop-steam=", out val))
+                {
+                    SteamOverride = val == "1";
+                }
                 else if (TryGetArgValue(arg, "--coop-res=", out val))
                 {
                     int w, h;
@@ -136,7 +143,7 @@ namespace ObraDinnCoop
 
             if (string.IsNullOrEmpty(Nick))
             {
-                Nick = "Inspector";
+                Nick = DefaultNick;
             }
         }
 
@@ -147,7 +154,8 @@ namespace ObraDinnCoop
             AutoHostPort = 0;
             AutoJoinHost = string.Empty;
             AutoJoinPort = 0;
-            Nick = "Inspector";
+            Nick = DefaultNick;
+            SteamOverride = null;
             ResWidth = 0;
             ResHeight = 0;
             _mutants.Clear();
