@@ -30,6 +30,7 @@ namespace ObraDinnCoop.Net
         SceneTransitionCommand = 0x41,
         MomentVisitUpdate = 0x42,
         GhostRevealSync = 0x43,
+        MemorySyncState = 0x44,
 
         WorldPropUpdate = 0x50,
         InventoryAndStatUpdate = 0x51

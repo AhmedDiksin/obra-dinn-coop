@@ -14,13 +14,25 @@ namespace ObraDinnCoop.Sync
     {
         public static event Action<string> OnToast;
 
-        private const byte GhostPhaseStart = 1;
+        private const byte GhostPhaseReady = 1;
         private const byte GhostPhaseComplete = 2;
+        private const byte GhostPhaseLaunch = 3;
+        private const byte GhostPhaseProgress = 4;
+
+        private const byte MemStatePreRevealReady = 1;
+        private const byte MemStateExitReady = 2;
+        private const byte MemStateExitCancel = 3;
+        private const byte MemStateCorpsePullStarted = 4;
+        private const byte MemStateCorpseUnlocked = 5;
 
         private const string ExploringToken = "__EXPLORING__";
         private const float LoadGuardSeconds = 0.75f;
         private const float TransitionToastDebounceSeconds = 2.5f;
         private const float TransitionRequestDebounceSeconds = 2.0f;
+        private const float PreRevealBarrierTimeoutSeconds = 45.0f;
+        private const float ExitBarrierTimeoutSeconds = 30.0f;
+        private const float GhostProgressIntervalSeconds = 0.125f;
+        private const float StaleReadyWindowSeconds = 60.0f;
 
         private static bool _initialized;
         private static uint _lastAppliedEpoch;
@@ -53,16 +65,61 @@ namespace ObraDinnCoop.Sync
         private static float _pendingGuestShipJoinDeadline;
         private static bool _didInitialShipJoinSync;
 
+        // Pre-RevealNewPages barrier state (keeps both players' Logbooks filling together).
+        private static string _preRevealMomentId = string.Empty;
+        private static bool _preRevealLocalReady;
+        private static bool _preRevealPartnerReady;
+        private static float _preRevealWaitStart;
+        private static bool _preRevealToastShown;
+        private static string _preRevealRemoteReadyMomentId = string.Empty;
+        private static float _preRevealRemoteReadyAt = -100f;
+        private static bool _preRevealPartnerNoticeShown;
+
+        // ExitPortal sync barrier state (waits at the door so nobody gets yanked out early).
+        private static string _exitMomentId = string.Empty;
+        private static bool _exitLocalReady;
+        private static bool _exitPartnerReady;
+        private static float _exitWaitStart;
+        private static bool _exitToastShown;
+        private static bool _exitPartnerNoticeShown;
+        private static string _exitRemoteReadyMomentId = string.Empty;
+        private static float _exitRemoteReadyAt = -100f;
+        private static ExitPortal _exitLocalPortal;
+
+        // Symmetric GhostReveal (death / vapor trail) sync state.
+        private static bool _ghostLocalReady;
+        private static bool _ghostPartnerReady;
+        private static string _ghostRemoteReadyMomentId = string.Empty;
+        private static float _ghostRemoteReadyAt = -100f;
+        private static string _pendingRemoteGhostLaunchMomentId = string.Empty;
+        private static float _pendingRemoteGhostLaunchAt = -100f;
+        private static bool _ghostTrailInFlight;
+        private static bool _ghostLocalLaunched;
+        private static bool _suppressGhostLaunchBroadcast;
+        private static bool _ghostCompletionToastShown;
+        private static bool _ghostLaunchToastShown;
+        private static bool _ghostPartnerCanSeeTrail;
+        private static bool _lastLocalTrailCanSee;
+        private static float _ghostRemoteFlightLoc;
+        private static float _ghostLastProgressSentAt = -100f;
+        private static bool _insideVaporTrailUpdate;
+        private static VaporTrail _activeVaporTrail;
+        private static string _lastActiveSceneForReset = string.Empty;
+
         // Cached reflection fields for private game internals.
         private static bool _reflectionResolved;
         private static FieldInfo _fiCorpseUnlocked;
         private static FieldInfo _fiCorpseVisited;
         private static FieldInfo _fiLanternOn;
         private static FieldInfo _fiMomentStater;
+        private static FieldInfo _fiMomentMusicOneShot;
         private static FieldInfo _fiGhostMomentId;
         private static FieldInfo _fiGhostCorpses;
         private static FieldInfo _fiGhostStater;
         private static FieldInfo _fiInitResultTurnOn;
+        private static FieldInfo _fiVaporFlightLoc;
+        private static FieldInfo _fiVaporTotalLength;
+        private static MethodInfo _miVaporGetLocWorldPos;
 
         public static void Initialize()
         {
@@ -154,11 +211,119 @@ namespace ObraDinnCoop.Sync
                 }
             }
 
+            // Reset per-scene barriers cleanly whenever the active scene changes.
+            string curSceneNow = GetActiveSceneName();
+            if (!string.Equals(curSceneNow, _lastActiveSceneForReset, StringComparison.Ordinal))
+            {
+                _lastActiveSceneForReset = curSceneNow;
+                OnActiveSceneChanged(curSceneNow);
+            }
+
+            // Detect walking back inside away from an ExitPortal we were waiting at.
+            PollExitPortalCancel(curSceneNow);
+
             // Poll at ~10 Hz on unscaled real time for corpse unlock and GhostReveal completion.
             if (now - _lastPollTime >= 0.1f)
             {
                 _lastPollTime = now;
                 PollUnlockAndGhostCompletion();
+            }
+        }
+
+        private static void OnActiveSceneChanged(string newScene)
+        {
+            ResetPreRevealBarrier(false);
+            ResetExitBarrier(false);
+            if (!string.Equals(newScene, "Ship", StringComparison.Ordinal))
+            {
+                ResetGhostRevealState(false);
+            }
+            if (!string.IsNullOrEmpty(_pendingPullCorpseMomentId) && !newScene.StartsWith("d0", StringComparison.Ordinal))
+            {
+                _pendingPullCorpseMomentId = string.Empty;
+            }
+        }
+
+        private static void ResetPreRevealBarrier(bool clearRemoteCache)
+        {
+            _preRevealMomentId = string.Empty;
+            _preRevealLocalReady = false;
+            _preRevealPartnerReady = false;
+            _preRevealWaitStart = 0f;
+            _preRevealToastShown = false;
+            _preRevealPartnerNoticeShown = false;
+            if (clearRemoteCache)
+            {
+                _preRevealRemoteReadyMomentId = string.Empty;
+                _preRevealRemoteReadyAt = -100f;
+            }
+        }
+
+        private static void ResetExitBarrier(bool clearRemoteCache)
+        {
+            _exitMomentId = string.Empty;
+            _exitLocalReady = false;
+            _exitPartnerReady = false;
+            _exitWaitStart = 0f;
+            _exitToastShown = false;
+            _exitPartnerNoticeShown = false;
+            _exitLocalPortal = null;
+            if (clearRemoteCache)
+            {
+                _exitRemoteReadyMomentId = string.Empty;
+                _exitRemoteReadyAt = -100f;
+            }
+        }
+
+        private static void ResetGhostRevealState(bool clearRemoteCache)
+        {
+            _activeGhostRevealMomentId = string.Empty;
+            _ghostLocalReady = false;
+            _ghostPartnerReady = false;
+            _ghostTrailInFlight = false;
+            _ghostLocalLaunched = false;
+            _suppressGhostLaunchBroadcast = false;
+            _ghostCompletionToastShown = false;
+            _ghostLaunchToastShown = false;
+            _ghostPartnerCanSeeTrail = false;
+            _lastLocalTrailCanSee = false;
+            _ghostRemoteFlightLoc = 0f;
+            _ghostLastProgressSentAt = -100f;
+            _insideVaporTrailUpdate = false;
+            _activeVaporTrail = null;
+            if (clearRemoteCache)
+            {
+                _ghostRemoteReadyMomentId = string.Empty;
+                _ghostRemoteReadyAt = -100f;
+                _pendingRemoteGhostLaunchMomentId = string.Empty;
+                _pendingRemoteGhostLaunchAt = -100f;
+            }
+        }
+
+        private static void PollExitPortalCancel(string activeScene)
+        {
+            if (!_exitLocalReady || _exitPartnerReady || _exitLocalPortal == null || Player.instance == null)
+            {
+                return;
+            }
+            if (!IsSyncActive() || !string.Equals(activeScene, _exitMomentId, StringComparison.Ordinal))
+            {
+                return;
+            }
+            try
+            {
+                float x = _exitLocalPortal.transform.worldToLocalMatrix.MultiplyPoint(Player.instance.eyePos).x;
+                if (x > 0.25f)
+                {
+                    string mid = _exitMomentId;
+                    _exitLocalReady = false;
+                    _exitToastShown = false;
+                    _exitWaitStart = 0f;
+                    SendMemorySyncState(MemStateExitCancel, mid);
+                }
+            }
+            catch
+            {
             }
         }
 
@@ -172,7 +337,10 @@ namespace ObraDinnCoop.Sync
 
             _pendingTransition = null;
             _pendingPullCorpseMomentId = string.Empty;
-            _activeGhostRevealMomentId = string.Empty;
+            ResetPreRevealBarrier(true);
+            ResetExitBarrier(true);
+            ResetGhostRevealState(true);
+            _lastActiveSceneForReset = string.Empty;
             _pendingGuestOffsetScene = string.Empty;
             _pendingGuestShipJoinSync = false;
             _pendingGuestShipJoinDeadline = 0f;
@@ -194,7 +362,10 @@ namespace ObraDinnCoop.Sync
             _lastAppliedEpoch = 0;
             _pendingTransition = null;
             _pendingPullCorpseMomentId = string.Empty;
-            _activeGhostRevealMomentId = string.Empty;
+            ResetPreRevealBarrier(true);
+            ResetExitBarrier(true);
+            ResetGhostRevealState(true);
+            _lastActiveSceneForReset = string.Empty;
             _pendingGuestOffsetScene = string.Empty;
             _pendingGuestShipJoinSync = false;
             _pendingGuestShipJoinDeadline = 0f;
@@ -215,6 +386,23 @@ namespace ObraDinnCoop.Sync
         private static bool IsSyncActive()
         {
             return SessionManager.IsConnected && !IsSyncBlockedByMutant();
+        }
+
+        private static string GetPartnerName()
+        {
+            string nick = SessionManager.PeerNick;
+            return string.IsNullOrEmpty(nick) ? "Partner" : nick;
+        }
+
+        private static string FormatPartnerTransitionToast(string target)
+        {
+            string friendly = FormatSceneToast(target);
+            string peer = GetPartnerName();
+            if (string.Equals(friendly, "Ship", StringComparison.Ordinal))
+            {
+                return peer + " returned to Ship.";
+            }
+            return peer + " entering " + friendly + "...";
         }
 
         private static void EmitToast(string msg)
@@ -278,9 +466,13 @@ namespace ObraDinnCoop.Sync
             _fiCorpseVisited = typeof(CorpseBox).GetField("alreadyVisited_", instNonPub);
             _fiLanternOn = typeof(Lantern).GetField("on", instNonPub);
             _fiMomentStater = typeof(MomentLogic).GetField("stater", instNonPub);
+            _fiMomentMusicOneShot = typeof(MomentLogic).GetField("musicAudioOneShot", instNonPub);
             _fiGhostMomentId = typeof(GhostReveal).GetField("revealingMomentId", instNonPub);
             _fiGhostCorpses = typeof(GhostReveal).GetField("corpses", instNonPub);
             _fiGhostStater = typeof(GhostReveal).GetField("stater", instNonPub);
+            _fiVaporFlightLoc = typeof(VaporTrail).GetField("flightLoc", instNonPub);
+            _fiVaporTotalLength = typeof(VaporTrail).GetField("totalLength", instNonPub);
+            _miVaporGetLocWorldPos = typeof(VaporTrail).GetMethod("GetLocWorldPos", instNonPub, null, new Type[] { typeof(float) }, null);
 
             Type initResultType = typeof(GhostReveal).GetNestedType("InitResult", BindingFlags.NonPublic);
             if (initResultType != null)
@@ -399,11 +591,11 @@ namespace ObraDinnCoop.Sync
                 || (TargetsMatch(_lastLocalInitiatedTarget, cmd.Target) && (now - _lastLocalInitiatedAt) < 4.0f);
             if (!cmd.Silent)
             {
-                // Host handling a queued remote request broadcasts + shows "Partner requested".
+                // Host handling a queued remote request broadcasts + shows attributed partner toast.
                 if (SessionManager.IsHost && !cmd.InitiatorIsHost)
                 {
                     BroadcastSceneTransitionCommand(cmd.Target, cmd.Fast, false);
-                    EmitTransitionToast("req:" + friendly, "Partner requested: " + friendly);
+                    EmitTransitionToast("req:" + friendly, FormatPartnerTransitionToast(cmd.Target));
                 }
                 else if (localInitiated)
                 {
@@ -415,7 +607,7 @@ namespace ObraDinnCoop.Sync
                 }
                 else
                 {
-                    EmitTransitionToast("req:" + friendly, "Partner requested: " + friendly);
+                    EmitTransitionToast("req:" + friendly, FormatPartnerTransitionToast(cmd.Target));
                 }
             }
             _lastLocalInitiatedTarget = string.Empty;
@@ -808,6 +1000,41 @@ namespace ObraDinnCoop.Sync
             });
         }
 
+        private static void SendGhostTrailProgress(string momentId, float flightLoc, bool canSee)
+        {
+            if (!IsSyncActive() || string.IsNullOrEmpty(momentId))
+            {
+                return;
+            }
+            byte[] payload = Protocol.EncodePayload(delegate(BinaryWriter bw)
+            {
+                bw.Write(momentId);
+                bw.Write(GhostPhaseProgress);
+                bw.Write(flightLoc);
+                bw.Write(canSee);
+            });
+            SessionManager.SendUnreliable(MsgType.GhostRevealSync, payload);
+        }
+
+        private static void SendMemorySyncState(byte kind, string momentId)
+        {
+            if (!IsSyncActive() || string.IsNullOrEmpty(momentId))
+            {
+                return;
+            }
+            byte[] payload = Protocol.EncodePayload(delegate(BinaryWriter bw)
+            {
+                bw.Write(kind);
+                bw.Write(momentId);
+            });
+            SessionManager.SendReliable(MsgType.MemorySyncState, payload);
+            FlightRecorder.Record("memory.barrier.sent", new Dictionary<string, object>
+            {
+                { "kind", (int)kind },
+                { "momentId", momentId }
+            });
+        }
+
         private static void PollUnlockAndGhostCompletion()
         {
             if (SaveData.it == null)
@@ -825,6 +1052,7 @@ namespace ObraDinnCoop.Sync
                         string unlockedId = _pendingPullCorpseMomentId;
                         _pendingPullCorpseMomentId = string.Empty;
                         BroadcastMomentVisitUpdate(unlockedId);
+                        SendMemorySyncState(MemStateCorpseUnlocked, unlockedId);
                         EmitToast("Unlocked a new memory!");
                     }
                 }
@@ -842,11 +1070,15 @@ namespace ObraDinnCoop.Sync
                     {
                         string doneId = _activeGhostRevealMomentId;
                         _activeGhostRevealMomentId = string.Empty;
-                        if (SessionManager.IsHost)
+                        _ghostTrailInFlight = false;
+                        _activeVaporTrail = null;
+                        // Symmetric: whichever player finishes first notifies partner so both finish together.
+                        BroadcastGhostRevealSync(doneId, GhostPhaseComplete);
+                        if (!_ghostCompletionToastShown)
                         {
-                            BroadcastGhostRevealSync(doneId, GhostPhaseComplete);
+                            _ghostCompletionToastShown = true;
+                            EmitToast("Ghost trail complete.");
                         }
-                        EmitToast("Pocket watch trail complete.");
                     }
                 }
                 catch
@@ -1094,6 +1326,9 @@ namespace ObraDinnCoop.Sync
                 }
 
                 _activeGhostRevealMomentId = string.Empty;
+                _ghostTrailInFlight = false;
+                _activeVaporTrail = null;
+                _ghostPartnerCanSeeTrail = false;
             }
 
             if (broadcastIfHost && IsSyncActive() && !string.IsNullOrEmpty(targetMomentId))
@@ -1177,6 +1412,9 @@ namespace ObraDinnCoop.Sync
                 case MsgType.GhostRevealSync:
                     HandleGhostRevealSync(br);
                     break;
+                case MsgType.MemorySyncState:
+                    HandleMemorySyncState(br);
+                    break;
             }
         }
 
@@ -1235,7 +1473,7 @@ namespace ObraDinnCoop.Sync
 
             string friendly = FormatSceneToast(target);
             BroadcastSceneTransitionCommand(target, fast, false);
-            EmitTransitionToast("req:" + friendly, "Partner requested: " + friendly);
+            EmitTransitionToast("req:" + friendly, FormatPartnerTransitionToast(target));
             ExecuteLocalSceneLoad(target);
         }
 
@@ -1337,21 +1575,311 @@ namespace ObraDinnCoop.Sync
             string momentId = br.ReadString();
             byte phase = br.ReadByte();
 
+            if (phase == GhostPhaseProgress)
+            {
+                float remoteLoc = 0f;
+                bool remoteCanSee = false;
+                if (br.BaseStream.Position + 5 <= br.BaseStream.Length)
+                {
+                    remoteLoc = br.ReadSingle();
+                    remoteCanSee = br.ReadBoolean();
+                }
+                if (_ghostTrailInFlight && string.Equals(_activeGhostRevealMomentId, momentId, StringComparison.Ordinal))
+                {
+                    if (remoteLoc > _ghostRemoteFlightLoc)
+                    {
+                        _ghostRemoteFlightLoc = remoteLoc;
+                    }
+                    _ghostPartnerCanSeeTrail = remoteCanSee;
+                }
+                return;
+            }
+
             FlightRecorder.Record("memory.ghost.recv", new Dictionary<string, object>
             {
                 { "momentId", momentId ?? string.Empty },
                 { "phase", (int)phase }
             });
 
-            if (phase == GhostPhaseStart)
+            float now = Time.realtimeSinceStartup;
+            if (phase == GhostPhaseReady)
             {
-                _activeGhostRevealMomentId = momentId ?? string.Empty;
-                EmitToast("Ghost trail active...");
+                _ghostRemoteReadyMomentId = momentId ?? string.Empty;
+                _ghostRemoteReadyAt = now;
+                if (_ghostLocalReady && string.Equals(_activeGhostRevealMomentId, momentId, StringComparison.Ordinal) && !_ghostPartnerReady)
+                {
+                    _ghostPartnerReady = true;
+                    EmitToast(GetPartnerName() + " is ready — raise watch together.");
+                }
+            }
+            else if (phase == GhostPhaseLaunch)
+            {
+                if (_ghostLocalReady && string.Equals(_activeGhostRevealMomentId, momentId, StringComparison.Ordinal))
+                {
+                    LaunchGhostRevealLocally(momentId, true);
+                }
+                else
+                {
+                    _pendingRemoteGhostLaunchMomentId = momentId ?? string.Empty;
+                    _pendingRemoteGhostLaunchAt = now;
+                }
             }
             else if (phase == GhostPhaseComplete)
             {
+                bool hadActive = !string.IsNullOrEmpty(_activeGhostRevealMomentId)
+                    && string.Equals(_activeGhostRevealMomentId, momentId, StringComparison.Ordinal);
                 CompleteGhostRevealLocally(momentId, false);
-                EmitToast("Ghost trail revealed.");
+                if (!_ghostCompletionToastShown && (hadActive || !string.IsNullOrEmpty(momentId)))
+                {
+                    _ghostCompletionToastShown = true;
+                    EmitToast(GetPartnerName() + " finished the ghost trail.");
+                }
+            }
+        }
+
+        private static void HandleMemorySyncState(BinaryReader br)
+        {
+            byte kind = br.ReadByte();
+            string momentId = br.ReadString();
+            if (string.IsNullOrEmpty(momentId))
+            {
+                return;
+            }
+
+            FlightRecorder.Record("memory.barrier.recv", new Dictionary<string, object>
+            {
+                { "kind", (int)kind },
+                { "momentId", momentId }
+            });
+
+            float now = Time.realtimeSinceStartup;
+            string activeScene = GetActiveSceneName();
+            string peer = GetPartnerName();
+
+            switch (kind)
+            {
+                case MemStatePreRevealReady:
+                    _preRevealRemoteReadyMomentId = momentId;
+                    _preRevealRemoteReadyAt = now;
+                    if (string.Equals(_preRevealMomentId, momentId, StringComparison.Ordinal))
+                    {
+                        _preRevealPartnerReady = true;
+                    }
+                    else if (string.Equals(activeScene, momentId, StringComparison.Ordinal) && !_preRevealLocalReady && !_preRevealPartnerNoticeShown)
+                    {
+                        _preRevealPartnerNoticeShown = true;
+                        bool inMenu = BookSync.IsBookOpen() || string.Equals(activeScene, "Pause", StringComparison.Ordinal);
+                        if (inMenu)
+                        {
+                            EmitToast(peer + " reached the Logbook reveal — close Logbook/menu to watch together!");
+                        }
+                        else
+                        {
+                            EmitToast(peer + " reached the Logbook reveal — catching up...");
+                        }
+                    }
+                    break;
+
+                case MemStateExitReady:
+                    _exitRemoteReadyMomentId = momentId;
+                    _exitRemoteReadyAt = now;
+                    if (string.Equals(_exitMomentId, momentId, StringComparison.Ordinal))
+                    {
+                        _exitPartnerReady = true;
+                    }
+                    else if (string.Equals(activeScene, momentId, StringComparison.Ordinal) && !_exitLocalReady && !_exitPartnerNoticeShown)
+                    {
+                        _exitPartnerNoticeShown = true;
+                        EmitToast(peer + " is waiting at the exit door.");
+                    }
+                    break;
+
+                case MemStateExitCancel:
+                    if (string.Equals(_exitRemoteReadyMomentId, momentId, StringComparison.Ordinal))
+                    {
+                        _exitRemoteReadyMomentId = string.Empty;
+                        _exitRemoteReadyAt = -100f;
+                    }
+                    if (string.Equals(_exitMomentId, momentId, StringComparison.Ordinal))
+                    {
+                        _exitPartnerReady = false;
+                        _exitPartnerNoticeShown = false;
+                    }
+                    break;
+
+                case MemStateCorpsePullStarted:
+                    EmitToast(peer + " is pulling a memory...");
+                    break;
+
+                case MemStateCorpseUnlocked:
+                    EmitToast(peer + " unlocked a new memory!");
+                    break;
+            }
+        }
+
+        private static bool ShouldHoldPreRevealBarrier(MomentLogic ml)
+        {
+            if (ml == null || string.IsNullOrEmpty(ml.id))
+            {
+                return false;
+            }
+            if (!string.Equals(GetMomentStateName(ml), "PrepRevealingBookPages", StringComparison.Ordinal))
+            {
+                return false;
+            }
+            ResolveReflection();
+            AudioOneShot music = null;
+            try
+            {
+                if (_fiMomentMusicOneShot != null)
+                {
+                    music = _fiMomentMusicOneShot.GetValue(ml) as AudioOneShot;
+                }
+            }
+            catch
+            {
+                music = null;
+            }
+            bool musicReady = (music == null) || music.done || (ml.musicAudioClip != null && music.time > ml.musicAudioClip.length - 2f);
+            if (!musicReady)
+            {
+                return false;
+            }
+
+            float now = Time.realtimeSinceStartup;
+            if (!string.Equals(_preRevealMomentId, ml.id, StringComparison.Ordinal))
+            {
+                _preRevealMomentId = ml.id;
+                _preRevealLocalReady = false;
+                _preRevealToastShown = false;
+                _preRevealWaitStart = now;
+                _preRevealPartnerReady = string.Equals(_preRevealRemoteReadyMomentId, ml.id, StringComparison.Ordinal)
+                    && (now - _preRevealRemoteReadyAt) < StaleReadyWindowSeconds;
+                if (_preRevealPartnerReady)
+                {
+                    _preRevealRemoteReadyMomentId = string.Empty;
+                }
+            }
+
+            if (!_preRevealLocalReady)
+            {
+                _preRevealLocalReady = true;
+                _preRevealWaitStart = now;
+                SendMemorySyncState(MemStatePreRevealReady, ml.id);
+            }
+
+            if (_preRevealPartnerReady)
+            {
+                return false;
+            }
+
+            if ((now - _preRevealWaitStart) >= PreRevealBarrierTimeoutSeconds)
+            {
+                FlightRecorder.Record("memory.prereveal.timeout", new Dictionary<string, object> { { "momentId", ml.id } });
+                return false;
+            }
+
+            try
+            {
+                Monitor.BlackOut(1);
+                Game.BlockPauseMenuForOneFrame();
+            }
+            catch
+            {
+            }
+
+            if (!_preRevealToastShown)
+            {
+                _preRevealToastShown = true;
+                EmitToast("Waiting for " + GetPartnerName() + " to reach Logbook reveal...");
+            }
+            return true;
+        }
+
+        private static bool LaunchGhostRevealLocally(string momentId, bool fromRemote)
+        {
+            if (_ghostLocalLaunched)
+            {
+                return true;
+            }
+            ResolveReflection();
+            GhostReveal gr = null;
+            try
+            {
+                gr = UnityEngine.Object.FindObjectOfType<GhostReveal>();
+            }
+            catch
+            {
+                gr = null;
+            }
+            if (gr == null || !gr.enabled || gr.vaporTrail == null || gr.vaporEmit == null || gr.vaporEmit.source == null)
+            {
+                return false;
+            }
+
+            string curState = string.Empty;
+            object staterObj = null;
+            try
+            {
+                if (_fiGhostStater != null)
+                {
+                    staterObj = _fiGhostStater.GetValue(gr);
+                    if (staterObj != null)
+                    {
+                        PropertyInfo pi = staterObj.GetType().GetProperty("curStateId");
+                        if (pi != null)
+                        {
+                            object v = pi.GetValue(staterObj, null);
+                            curState = v != null ? v.ToString() : string.Empty;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                return false;
+            }
+
+            if (!string.Equals(curState, "WaitingToLaunchTrail", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            try
+            {
+                _suppressGhostLaunchBroadcast = true;
+                _ghostLocalLaunched = true;
+                _ghostTrailInFlight = true;
+                _activeVaporTrail = gr.vaporTrail;
+                gr.vaporEmit.emitting = false;
+                gr.vaporTrail.Launch(gr.vaporEmit.source.position);
+
+                Type stateEnum = typeof(GhostReveal).GetNestedType("State", BindingFlags.NonPublic);
+                if (stateEnum != null && staterObj != null)
+                {
+                    object flightVal = Enum.Parse(stateEnum, "TrailInFlight");
+                    MethodInfo goMi = staterObj.GetType().GetMethod("Go", new Type[] { stateEnum, typeof(bool) });
+                    if (goMi != null)
+                    {
+                        goMi.Invoke(staterObj, new object[] { flightVal, false });
+                    }
+                }
+
+                if (!_ghostLaunchToastShown)
+                {
+                    _ghostLaunchToastShown = true;
+                    EmitToast(fromRemote ? (GetPartnerName() + " launched the ghost trail.") : "Launched the ghost trail.");
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogWarning("LaunchGhostRevealLocally error: " + ex.Message);
+                return false;
+            }
+            finally
+            {
+                _suppressGhostLaunchBroadcast = false;
             }
         }
 
@@ -1601,6 +2129,11 @@ namespace ObraDinnCoop.Sync
                 d["exitPortalPos"] = exitPortalPos;
                 d["firstFacePos"] = firstFacePos;
                 d["hasGhostReveal"] = gr != null && gr.enabled;
+                d["preRevealWaiting"] = _preRevealLocalReady && !_preRevealPartnerReady;
+                d["exitWaiting"] = _exitLocalReady && !_exitPartnerReady;
+                d["ghostLocalReady"] = _ghostLocalReady;
+                d["ghostPartnerReady"] = _ghostPartnerReady;
+                d["ghostTrailInFlight"] = _ghostTrailInFlight;
                 d["pullableCorpseId"] = (ml != null && ml.pullableCorpseBox != null)
                     ? (ml.pullableCorpseBox.visitMomentId ?? string.Empty)
                     : string.Empty;
@@ -1853,6 +2386,77 @@ namespace ObraDinnCoop.Sync
             }
         }
 
+        [HarmonyPatch(typeof(MomentLogic), "Update")]
+        private static class Patch_MomentLogicUpdate
+        {
+            private static bool Prefix(MomentLogic __instance)
+            {
+                if (ApplyGuard.IsActive || !IsSyncActive() || __instance == null || __instance.isFinal)
+                {
+                    return true;
+                }
+                return !ShouldHoldPreRevealBarrier(__instance);
+            }
+        }
+
+        [HarmonyPatch(typeof(ExitPortal), "get_outsideT")]
+        private static class Patch_ExitPortalGetOutsideT
+        {
+            private static void Postfix(ExitPortal __instance, ref float __result)
+            {
+                if (ApplyGuard.IsActive || !IsSyncActive() || __result <= 0f || __instance == null)
+                {
+                    return;
+                }
+                string mid = __instance.momentId;
+                if (string.IsNullOrEmpty(mid) || !mid.StartsWith("d0", StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                float now = Time.realtimeSinceStartup;
+                if (!string.Equals(_exitMomentId, mid, StringComparison.Ordinal))
+                {
+                    _exitMomentId = mid;
+                    _exitLocalReady = false;
+                    _exitToastShown = false;
+                    _exitWaitStart = now;
+                    _exitPartnerReady = string.Equals(_exitRemoteReadyMomentId, mid, StringComparison.Ordinal)
+                        && (now - _exitRemoteReadyAt) < StaleReadyWindowSeconds;
+                    if (_exitPartnerReady)
+                    {
+                        _exitRemoteReadyMomentId = string.Empty;
+                    }
+                }
+
+                _exitLocalPortal = __instance;
+                if (!_exitLocalReady)
+                {
+                    _exitLocalReady = true;
+                    _exitWaitStart = now;
+                    SendMemorySyncState(MemStateExitReady, mid);
+                }
+
+                if (_exitPartnerReady)
+                {
+                    return;
+                }
+
+                if ((now - _exitWaitStart) >= ExitBarrierTimeoutSeconds)
+                {
+                    FlightRecorder.Record("memory.exit.timeout", new Dictionary<string, object> { { "momentId", mid } });
+                    return;
+                }
+
+                if (!_exitToastShown)
+                {
+                    _exitToastShown = true;
+                    EmitToast("Waiting for " + GetPartnerName() + " at the exit door...");
+                }
+                __result = 0f;
+            }
+        }
+
         [HarmonyPatch(typeof(MomentLogic), "StartPullCorpse", new Type[] { typeof(CorpseBox) })]
         private static class Patch_StartPullCorpse
         {
@@ -1864,6 +2468,7 @@ namespace ObraDinnCoop.Sync
                 }
                 string id = corpseBox.visitMomentId ?? string.Empty;
                 _pendingPullCorpseMomentId = id;
+                SendMemorySyncState(MemStateCorpsePullStarted, id);
                 EmitToast("Activating pocket watch...");
                 FlightRecorder.Record("memory.pull.started", new Dictionary<string, object> { { "momentId", id } });
             }
@@ -1911,16 +2516,133 @@ namespace ObraDinnCoop.Sync
                     {
                         return;
                     }
+                    float now = Time.realtimeSinceStartup;
                     _activeGhostRevealMomentId = momentId;
-                    if (SessionManager.IsHost)
+                    _ghostLocalReady = true;
+                    _ghostLocalLaunched = false;
+                    _ghostTrailInFlight = false;
+                    _ghostCompletionToastShown = false;
+                    _ghostLaunchToastShown = false;
+                    _ghostRemoteFlightLoc = 0f;
+                    _ghostPartnerCanSeeTrail = false;
+                    _ghostPartnerReady = string.Equals(_ghostRemoteReadyMomentId, momentId, StringComparison.Ordinal)
+                        && (now - _ghostRemoteReadyAt) < StaleReadyWindowSeconds;
+                    if (_ghostPartnerReady)
                     {
-                        BroadcastGhostRevealSync(momentId, GhostPhaseStart);
+                        _ghostRemoteReadyMomentId = string.Empty;
                     }
-                    EmitToast("Pocket watch trail active.");
+
+                    // Symmetric: both peers report Ready (no duplicate "Ghost trail active" toast!).
+                    BroadcastGhostRevealSync(momentId, GhostPhaseReady);
+
+                    // If partner already launched the trail while we were still loading Ship, join immediately.
+                    if (string.Equals(_pendingRemoteGhostLaunchMomentId, momentId, StringComparison.Ordinal)
+                        && (now - _pendingRemoteGhostLaunchAt) < StaleReadyWindowSeconds)
+                    {
+                        _pendingRemoteGhostLaunchMomentId = string.Empty;
+                        if (LaunchGhostRevealLocally(momentId, true))
+                        {
+                            return;
+                        }
+                    }
+
+                    EmitToast(_ghostPartnerReady
+                        ? "Ghost trail ready — raise watch together."
+                        : ("Ghost trail ready — waiting for " + GetPartnerName() + "..."));
                 }
                 catch (Exception ex)
                 {
                     Plugin.LogWarning("GhostReveal.Init Postfix error: " + ex.Message);
+                }
+            }
+        }
+
+        [HarmonyPatch(typeof(VaporTrail), "Launch", new Type[] { typeof(Vector3) })]
+        private static class Patch_VaporTrailLaunch
+        {
+            private static void Postfix(VaporTrail __instance)
+            {
+                if (ApplyGuard.IsActive || !IsSyncActive() || __instance == null || string.IsNullOrEmpty(_activeGhostRevealMomentId))
+                {
+                    return;
+                }
+                _activeVaporTrail = __instance;
+                _ghostTrailInFlight = true;
+                _ghostLocalLaunched = true;
+                if (!_suppressGhostLaunchBroadcast)
+                {
+                    BroadcastGhostRevealSync(_activeGhostRevealMomentId, GhostPhaseLaunch);
+                    if (!_ghostLaunchToastShown)
+                    {
+                        _ghostLaunchToastShown = true;
+                        EmitToast("Launched the ghost trail.");
+                    }
+                }
+            }
+        }
+
+        [HarmonyPatch(typeof(VaporTrail), "Update")]
+        private static class Patch_VaporTrailUpdate
+        {
+            private static void Prefix(VaporTrail __instance)
+            {
+                _insideVaporTrailUpdate = false;
+                if (ApplyGuard.IsActive || !IsSyncActive() || !_ghostTrailInFlight || __instance == null || __instance != _activeVaporTrail || !__instance.inFlight)
+                {
+                    return;
+                }
+                ResolveReflection();
+                try
+                {
+                    float localLoc = _fiVaporFlightLoc != null ? (float)_fiVaporFlightLoc.GetValue(__instance) : 0f;
+                    float totalLen = _fiVaporTotalLength != null ? (float)_fiVaporTotalLength.GetValue(__instance) : 0f;
+                    if (_ghostRemoteFlightLoc > localLoc + 0.2f && _fiVaporFlightLoc != null)
+                    {
+                        float cap = totalLen > 0f ? (totalLen + __instance.spread) : _ghostRemoteFlightLoc;
+                        float target = Mathf.Min(_ghostRemoteFlightLoc, cap);
+                        float nextLoc = Mathf.Lerp(localLoc, target, 0.35f);
+                        _fiVaporFlightLoc.SetValue(__instance, nextLoc);
+                        localLoc = nextLoc;
+                    }
+                    float now = Time.realtimeSinceStartup;
+                    if ((now - _ghostLastProgressSentAt) >= GhostProgressIntervalSeconds)
+                    {
+                        _ghostLastProgressSentAt = now;
+                        bool canSee = _lastLocalTrailCanSee;
+                        if (_miVaporGetLocWorldPos != null)
+                        {
+                            Vector3 wp = (Vector3)_miVaporGetLocWorldPos.Invoke(__instance, new object[] { localLoc });
+                            canSee = Player.CanSee(wp);
+                        }
+                        SendGhostTrailProgress(_activeGhostRevealMomentId, localLoc, canSee);
+                    }
+                }
+                catch
+                {
+                }
+                _insideVaporTrailUpdate = true;
+            }
+
+            private static Exception Finalizer(Exception __exception)
+            {
+                _insideVaporTrailUpdate = false;
+                return __exception;
+            }
+        }
+
+        [HarmonyPatch(typeof(Player), "CanSee", new Type[] { typeof(Vector3) })]
+        private static class Patch_PlayerCanSeeForTrail
+        {
+            private static void Postfix(ref bool __result)
+            {
+                if (!_insideVaporTrailUpdate)
+                {
+                    return;
+                }
+                _lastLocalTrailCanSee = __result;
+                if (!__result && _ghostPartnerCanSeeTrail)
+                {
+                    __result = true;
                 }
             }
         }

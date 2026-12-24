@@ -17,7 +17,7 @@ namespace ObraDinnCoop.Sync
         private const byte RevealKindPage = 1;
         private const byte RevealKindChapter = 2;
         private const byte RevealKindChart = 3;
-        private const float RevealBarrierTimeoutSeconds = 15.0f;
+        private const float RevealBarrierTimeoutSeconds = 45.0f;
         private const float PartnerFateToastDebounceSeconds = 2.5f;
 
         private static bool _initialized;
@@ -825,7 +825,7 @@ namespace ObraDinnCoop.Sync
                     if (!_revealBarrierRemoteReady && !_revealBarrierToastShown)
                     {
                         _revealBarrierToastShown = true;
-                        EmitToast("Waiting for partner to finish Logbook reveal...");
+                        EmitToast("Waiting for " + GetPartnerDisplayName() + " to finish Logbook reveal...");
                     }
                 }
             }
@@ -1041,6 +1041,12 @@ namespace ObraDinnCoop.Sync
             EmitToast(count > 1
                 ? ("Partner updated " + count + " logbook entries.")
                 : "Partner updated a logbook entry.");
+        }
+
+        private static string GetPartnerDisplayName()
+        {
+            string nick = SessionManager.PeerNick;
+            return string.IsNullOrEmpty(nick) ? "partner" : nick;
         }
 
         private static void EmitToast(string msg)
@@ -2566,7 +2572,7 @@ namespace ObraDinnCoop.Sync
                     if (!_revealBarrierToastShown)
                     {
                         _revealBarrierToastShown = true;
-                        EmitToast("Waiting for partner to finish Logbook reveal...");
+                        EmitToast("Waiting for " + GetPartnerDisplayName() + " to finish Logbook reveal...");
                     }
                     return false;
                 }
