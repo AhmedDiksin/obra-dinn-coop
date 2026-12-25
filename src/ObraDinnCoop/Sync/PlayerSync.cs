@@ -130,8 +130,8 @@ namespace ObraDinnCoop.Sync
             // Update remote player puppet smoothing strictly on unscaled real time.
             RemotePlayerPuppet.Tick(unscaledDt);
 
-            // Send local pose at 20 Hz when connected.
-            if (SessionManager.IsConnected && Player.instance != null && (now - _lastPoseSentRealTime >= PoseSendIntervalSeconds))
+            // Send local pose at 20 Hz when connected (skip during invisible Ship native-rig preload).
+            if (SessionManager.IsConnected && !RemotePlayerPuppet.IsPreloadingNativeRig && Player.instance != null && (now - _lastPoseSentRealTime >= PoseSendIntervalSeconds))
             {
                 _lastPoseSentRealTime = now;
                 SendLocalPose();

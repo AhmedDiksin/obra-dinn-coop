@@ -1133,6 +1133,7 @@ namespace ObraDinnCoop.Sync
         {
             int w = CoopConfig.DefaultWidth;
             int h = CoopConfig.DefaultHeight;
+            int bestRefresh = 0;
             try
             {
                 UnityEngine.Resolution[] all = Screen.resolutions;
@@ -1153,14 +1154,21 @@ namespace ObraDinnCoop.Sync
                         w = maxW;
                         h = maxH;
                     }
+                    for (int i = 0; i < all.Length; i++)
+                    {
+                        if (all[i].width == w && all[i].height == h && all[i].refreshRate > bestRefresh)
+                        {
+                            bestRefresh = all[i].refreshRate;
+                        }
+                    }
                 }
             }
             catch
             {
             }
             bool full = Screen.fullScreen;
-            Screen.SetResolution(w, h, full);
-            Plugin.LogInfo(string.Format("Resolution configured: {0}x{1} {2}", w, h, full ? "fullscreen" : "windowed"));
+            Screen.SetResolution(w, h, full, bestRefresh);
+            Plugin.LogInfo(string.Format("Resolution configured: {0}x{1}@{2}Hz {3}", w, h, bestRefresh > 0 ? bestRefresh.ToString() : "default", full ? "fullscreen" : "windowed"));
             ApplyFrameRateFromCommandLine();
         }
 

@@ -31,6 +31,8 @@ namespace ObraDinnCoop.Sync
         private const float TransitionRequestDebounceSeconds = 2.0f;
         private const float PreRevealBarrierTimeoutSeconds = 45.0f;
         private const float ExitBarrierTimeoutSeconds = 30.0f;
+        private const float WaitToastGraceSeconds = 0.8f;
+        private const float BlackoutForceExecSeconds = 1.5f;
         private const float GhostProgressIntervalSeconds = 0.125f;
         private const float StaleReadyWindowSeconds = 60.0f;
 
@@ -54,6 +56,7 @@ namespace ObraDinnCoop.Sync
             public bool Silent;
             public CanonicalSnapshot PreSnapshot;
             public bool ApplySnapshot;
+            public float QueuedAt;
         }
 
         private static PendingTransition _pendingTransition;
@@ -64,6 +67,9 @@ namespace ObraDinnCoop.Sync
         private static bool _pendingGuestShipJoinSync;
         private static float _pendingGuestShipJoinDeadline;
         private static bool _didInitialShipJoinSync;
+        private static bool _hasGuestDeckHint;
+        private static Vector3 _guestDeckHintPos;
+        private static float _guestDeckHintYaw;
 
         // Pre-RevealNewPages barrier state (keeps both players' Logbooks filling together).
         private static string _preRevealMomentId = string.Empty;
@@ -157,7 +163,9 @@ namespace ObraDinnCoop.Sync
                     blackingOut = false;
                 }
 
-                if (!blackingOut && (now - _lastLoadIssuedAt >= LoadGuardSeconds))
+                bool forcePastBlackout = _pendingTransition.QueuedAt > 0f
+                    && (now - _pendingTransition.QueuedAt) >= BlackoutForceExecSeconds;
+                if ((!blackingOut || forcePastBlackout) && (now - _lastLoadIssuedAt >= LoadGuardSeconds))
                 {
                     PendingTransition cmd = _pendingTransition;
                     _pendingTransition = null;
@@ -180,12 +188,14 @@ namespace ObraDinnCoop.Sync
                 }
             }
 
-            // One-shot Guest Ship spawn sync ONLY on initial rowboat join when Host is already aboard on deck.
+            // Guest Ship deck spawn guard: prevents Guest from ending up in the initial rowboat
+            // both on initial join AND when returning to Ship from a memory.
             if (_pendingGuestShipJoinSync)
             {
-                if (SessionManager.IsHost || !SessionManager.IsConnected || _didInitialShipJoinSync || now >= _pendingGuestShipJoinDeadline)
+                if (SessionManager.IsHost || !SessionManager.IsConnected || now >= _pendingGuestShipJoinDeadline)
                 {
                     _pendingGuestShipJoinSync = false;
+                    _hasGuestDeckHint = false;
                 }
                 else
                 {
@@ -194,24 +204,44 @@ namespace ObraDinnCoop.Sync
                         && Player.instance != null
                         && Player.instance.motor != null
                         && Player.instance.motor.physical != null
-                        && Player.instance.motor.publishedToTransformAtLeastOnce
-                        && RemotePlayerPuppet.HasPose
-                        && string.Equals(RemotePlayerPuppet.CurrentScene, "Ship", StringComparison.Ordinal)
-                        && (now - RemotePlayerPuppet.LastPoseRealTime) <= 2.0f)
+                        && Player.instance.motor.publishedToTransformAtLeastOnce)
                     {
-                        Vector3 hostPos = RemotePlayerPuppet.CurrentPosition;
                         Vector3 localPos = Player.instance.footPos;
-                        if (hostPos.y > -1.0f && localPos.y < -1.0f)
+                        bool hasLiveHostPose = RemotePlayerPuppet.HasPose
+                            && string.Equals(RemotePlayerPuppet.CurrentScene, "Ship", StringComparison.Ordinal)
+                            && (now - RemotePlayerPuppet.LastPoseRealTime) <= 2.5f
+                            && RemotePlayerPuppet.CurrentPosition.y > -1.0f;
+
+                        if (localPos.y >= -1.0f)
                         {
-                            ApplyGuestShipJoinDeckSpawn(Player.instance, hostPos, RemotePlayerPuppet.CurrentYaw);
+                            // Already safely aboard on deck!
+                            _pendingGuestShipJoinSync = false;
+                            _hasGuestDeckHint = false;
+                            _didInitialShipJoinSync = true;
                         }
-                        _pendingGuestShipJoinSync = false;
-                        _didInitialShipJoinSync = true;
+                        else if (hasLiveHostPose)
+                        {
+                            ApplyGuestShipJoinDeckSpawn(Player.instance, RemotePlayerPuppet.CurrentPosition, RemotePlayerPuppet.CurrentYaw);
+                            _pendingGuestShipJoinSync = false;
+                            _hasGuestDeckHint = false;
+                            _didInitialShipJoinSync = true;
+                        }
+                        else if (_hasGuestDeckHint && _guestDeckHintPos.y > -1.0f)
+                        {
+                            ApplyGuestShipJoinDeckSpawn(Player.instance, _guestDeckHintPos, _guestDeckHintYaw);
+                            _pendingGuestShipJoinSync = false;
+                            _hasGuestDeckHint = false;
+                            _didInitialShipJoinSync = true;
+                        }
                     }
                 }
             }
 
             // Reset per-scene barriers cleanly whenever the active scene changes.
+            if (RemotePlayerPuppet.IsPreloadingNativeRig)
+            {
+                return;
+            }
             string curSceneNow = GetActiveSceneName();
             if (!string.Equals(curSceneNow, _lastActiveSceneForReset, StringComparison.Ordinal))
             {
@@ -237,6 +267,12 @@ namespace ObraDinnCoop.Sync
             if (!string.Equals(newScene, "Ship", StringComparison.Ordinal))
             {
                 ResetGhostRevealState(false);
+            }
+            else if (SessionManager.IsGuest && SessionManager.IsConnected)
+            {
+                // Always verify Guest didn't fall back to the initial rowboat when returning to Ship.
+                _pendingGuestShipJoinSync = true;
+                _pendingGuestShipJoinDeadline = Time.realtimeSinceStartup + 10f;
             }
             if (!string.IsNullOrEmpty(_pendingPullCorpseMomentId) && !newScene.StartsWith("d0", StringComparison.Ordinal))
             {
@@ -345,6 +381,7 @@ namespace ObraDinnCoop.Sync
             _pendingGuestShipJoinSync = false;
             _pendingGuestShipJoinDeadline = 0f;
             _didInitialShipJoinSync = false;
+            _hasGuestDeckHint = false;
             _lastTransitionToastKey = string.Empty;
             _lastTransitionToastAt = -100f;
             _lastSentRequestTarget = string.Empty;
@@ -370,6 +407,7 @@ namespace ObraDinnCoop.Sync
             _pendingGuestShipJoinSync = false;
             _pendingGuestShipJoinDeadline = 0f;
             _didInitialShipJoinSync = false;
+            _hasGuestDeckHint = false;
             _lastTransitionToastKey = string.Empty;
             _lastTransitionToastAt = -100f;
             _lastSentRequestTarget = string.Empty;
@@ -641,6 +679,10 @@ namespace ObraDinnCoop.Sync
                     {
                         _pendingGuestOffsetScene = cmd.Target;
                         _pendingGuestOffsetDeadline = Time.realtimeSinceStartup + 15f;
+                    }
+                    if (!RemotePlayerPuppet.IsUsingNativeRig && RemotePlayerPuppet.TryStartNativeRigPreload(cmd.Target))
+                    {
+                        return;
                     }
                     Game.LoadMomentScene(cmd.Target);
                 }
@@ -1467,6 +1509,7 @@ namespace ObraDinnCoop.Sync
                 queued.InitiatorIsHost = false;
                 queued.Silent = false;
                 queued.ApplySnapshot = false;
+                queued.QueuedAt = now;
                 _pendingTransition = queued;
                 return;
             }
@@ -1513,6 +1556,19 @@ namespace ObraDinnCoop.Sync
             cmd.InitiatorIsHost = initiatorIsHost;
             cmd.PreSnapshot = preSnap;
             cmd.ApplySnapshot = preSnap != null;
+            cmd.QueuedAt = Time.realtimeSinceStartup;
+
+            if (NormalizeTransitionTarget(target) == "Ship")
+            {
+                _pendingGuestShipJoinSync = true;
+                _pendingGuestShipJoinDeadline = cmd.QueuedAt + 12f;
+                if (preSnap != null && preSnap.ExploringSpotValid && preSnap.ExploringSpotFootPos.y > -1.0f)
+                {
+                    _hasGuestDeckHint = true;
+                    _guestDeckHintPos = preSnap.ExploringSpotFootPos;
+                    _guestDeckHintYaw = preSnap.ExploringSpotLook.eulerAngles.y;
+                }
+            }
 
             _pendingTransition = cmd;
 
@@ -1663,7 +1719,12 @@ namespace ObraDinnCoop.Sync
                     _preRevealRemoteReadyAt = now;
                     if (string.Equals(_preRevealMomentId, momentId, StringComparison.Ordinal))
                     {
+                        bool wasWaiting = _preRevealLocalReady && !_preRevealPartnerReady && _preRevealToastShown;
                         _preRevealPartnerReady = true;
+                        if (wasWaiting)
+                        {
+                            EmitToast("Starting Logbook reveal!");
+                        }
                     }
                     else if (string.Equals(activeScene, momentId, StringComparison.Ordinal) && !_preRevealLocalReady && !_preRevealPartnerNoticeShown)
                     {
@@ -1685,7 +1746,12 @@ namespace ObraDinnCoop.Sync
                     _exitRemoteReadyAt = now;
                     if (string.Equals(_exitMomentId, momentId, StringComparison.Ordinal))
                     {
+                        bool wasWaiting = _exitLocalReady && !_exitPartnerReady && _exitToastShown;
                         _exitPartnerReady = true;
+                        if (wasWaiting)
+                        {
+                            EmitToast("Both at exit door — returning to Ship...");
+                        }
                     }
                     else if (string.Equals(activeScene, momentId, StringComparison.Ordinal) && !_exitLocalReady && !_exitPartnerNoticeShown)
                     {
@@ -1776,6 +1842,10 @@ namespace ObraDinnCoop.Sync
             if ((now - _preRevealWaitStart) >= PreRevealBarrierTimeoutSeconds)
             {
                 FlightRecorder.Record("memory.prereveal.timeout", new Dictionary<string, object> { { "momentId", ml.id } });
+                if (_preRevealToastShown)
+                {
+                    EmitToast("Partner didn't reach reveal in time — continuing.");
+                }
                 return false;
             }
 
@@ -1788,7 +1858,7 @@ namespace ObraDinnCoop.Sync
             {
             }
 
-            if (!_preRevealToastShown)
+            if (!_preRevealToastShown && (now - _preRevealWaitStart) >= WaitToastGraceSeconds)
             {
                 _preRevealToastShown = true;
                 EmitToast("Waiting for " + GetPartnerName() + " to reach Logbook reveal...");
@@ -1897,10 +1967,16 @@ namespace ObraDinnCoop.Sync
                 return;
             }
 
-            if (target == "Ship" && !_didInitialShipJoinSync)
+            if (target == "Ship")
             {
                 _pendingGuestShipJoinSync = true;
-                _pendingGuestShipJoinDeadline = Time.realtimeSinceStartup + 10f;
+                _pendingGuestShipJoinDeadline = Time.realtimeSinceStartup + 12f;
+                if (snap.ExploringSpotValid && snap.ExploringSpotFootPos.y > -1.0f)
+                {
+                    _hasGuestDeckHint = true;
+                    _guestDeckHintPos = snap.ExploringSpotFootPos;
+                    _guestDeckHintYaw = snap.ExploringSpotLook.eulerAngles.y;
+                }
             }
 
             string cur = GetActiveSceneName();
@@ -1918,6 +1994,7 @@ namespace ObraDinnCoop.Sync
             cmd.Silent = true;
             cmd.PreSnapshot = null;
             cmd.ApplySnapshot = false;
+            cmd.QueuedAt = Time.realtimeSinceStartup;
             _pendingTransition = cmd;
 
             FlightRecorder.Record("memory.latejoin.queued", new Dictionary<string, object>
@@ -2258,8 +2335,16 @@ namespace ObraDinnCoop.Sync
         {
             private static bool Prefix(string momentId)
             {
-                if (ApplyGuard.IsActive || !IsSyncActive())
+                if (ApplyGuard.IsActive)
                 {
+                    return true;
+                }
+                if (!IsSyncActive())
+                {
+                    if (!RemotePlayerPuppet.IsUsingNativeRig && RemotePlayerPuppet.TryStartNativeRigPreload(momentId))
+                    {
+                        return false;
+                    }
                     return true;
                 }
 
@@ -2273,6 +2358,10 @@ namespace ObraDinnCoop.Sync
                     BroadcastSceneTransitionCommand(momentId, true, true);
                     EmitTransitionToast("enter:" + friendly, "Entering " + friendly + "...");
                     BookSync.ForceCloseBookForSceneChange();
+                    if (!RemotePlayerPuppet.IsUsingNativeRig && RemotePlayerPuppet.TryStartNativeRigPreload(momentId))
+                    {
+                        return false;
+                    }
                     return true;
                 }
 
@@ -2391,11 +2480,42 @@ namespace ObraDinnCoop.Sync
         {
             private static bool Prefix(MomentLogic __instance)
             {
+                if (RemotePlayerPuppet.IsPreloadingNativeRig)
+                {
+                    return false;
+                }
                 if (ApplyGuard.IsActive || !IsSyncActive() || __instance == null || __instance.isFinal)
                 {
                     return true;
                 }
                 return !ShouldHoldPreRevealBarrier(__instance);
+            }
+        }
+
+        [HarmonyPatch(typeof(MomentLogic), "Start")]
+        private static class Patch_MomentLogicStartPreloadGuard
+        {
+            private static bool Prefix()
+            {
+                return !RemotePlayerPuppet.IsPreloadingNativeRig;
+            }
+        }
+
+        [HarmonyPatch(typeof(GhostReveal), "Start")]
+        private static class Patch_GhostRevealStartPreloadGuard
+        {
+            private static bool Prefix()
+            {
+                return !RemotePlayerPuppet.IsPreloadingNativeRig;
+            }
+        }
+
+        [HarmonyPatch(typeof(Player), "Start")]
+        private static class Patch_PlayerStartPreloadGuard
+        {
+            private static bool Prefix()
+            {
+                return !RemotePlayerPuppet.IsPreloadingNativeRig;
             }
         }
 
@@ -2445,13 +2565,17 @@ namespace ObraDinnCoop.Sync
                 if ((now - _exitWaitStart) >= ExitBarrierTimeoutSeconds)
                 {
                     FlightRecorder.Record("memory.exit.timeout", new Dictionary<string, object> { { "momentId", mid } });
+                    if (_exitToastShown)
+                    {
+                        EmitToast("Auto-exiting memory...");
+                    }
                     return;
                 }
 
-                if (!_exitToastShown)
+                if (!_exitToastShown && (now - _exitWaitStart) >= WaitToastGraceSeconds)
                 {
                     _exitToastShown = true;
-                    EmitToast("Waiting for " + GetPartnerName() + " at the exit door...");
+                    EmitToast("Waiting for " + GetPartnerName() + " at the exit door... (auto-exits in 30s)");
                 }
                 __result = 0f;
             }
@@ -2492,6 +2616,65 @@ namespace ObraDinnCoop.Sync
         [HarmonyPatch(typeof(GhostReveal), "Init")]
         private static class Patch_GhostRevealInit
         {
+            private static void Prefix(GhostReveal __instance)
+            {
+                if (__instance == null || ApplyGuard.IsActive || SaveData.it == null || SaveData.it.general == null)
+                {
+                    return;
+                }
+                try
+                {
+                    string lastVisited = SaveData.it.general.lastVisitedMomentId;
+                    if (string.IsNullOrEmpty(lastVisited) || __instance.pathsRoot == null || __instance.allCorpsesInLevel == null)
+                    {
+                        return;
+                    }
+                    SaveData.MomentDataRo md = SaveData.it.momentRo[lastVisited];
+                    if (md != null && md.revealedGhosts)
+                    {
+                        return;
+                    }
+                    Transform pathTr = __instance.pathsRoot.transform.Find(lastVisited);
+                    if (pathTr == null)
+                    {
+                        return;
+                    }
+                    VaporTrailPath path = pathTr.GetComponent<VaporTrailPath>();
+                    if (path == null || path.stops == null || path.stops.Count == 0)
+                    {
+                        return;
+                    }
+                    // Ensure scene Phantoms/VisHiders reflect current SaveData before GhostReveal looks up corpses.
+                    RefreshSceneProgressionObjects();
+                    for (int i = 0; i < path.stops.Count; i++)
+                    {
+                        string targetName = "body_" + path.stops[i].crewId;
+                        bool anyActive = false;
+                        Corpse inactiveMatch = null;
+                        for (int j = 0; j < __instance.allCorpsesInLevel.Count; j++)
+                        {
+                            Corpse c = __instance.allCorpsesInLevel[j];
+                            if (c == null || c.name != targetName) continue;
+                            if (c.isActiveAndEnabled)
+                            {
+                                anyActive = true;
+                                break;
+                            }
+                            inactiveMatch = c;
+                        }
+                        if (!anyActive && inactiveMatch != null && inactiveMatch.gameObject != null)
+                        {
+                            inactiveMatch.gameObject.SetActive(true);
+                            Plugin.LogInfo("GhostReveal pre-activated corpse for trail init: " + targetName);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Plugin.LogWarning("GhostReveal.Init Prefix warning: " + ex.Message);
+                }
+            }
+
             private static void Postfix(GhostReveal __instance, object __result)
             {
                 if (__instance == null || __result == null || ApplyGuard.IsActive || !IsSyncActive())

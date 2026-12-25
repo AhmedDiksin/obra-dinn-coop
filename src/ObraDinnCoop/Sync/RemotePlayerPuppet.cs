@@ -20,8 +20,8 @@ namespace ObraDinnCoop.Sync
         private const string PuppetRootName = "ObraDinnCoop_RemotePlayerPuppet";
         private const float SmoothSpeed = 14f;
         private const float SnapDistanceSq = 36f; // 6 m
-        // Tightened per real-playtest feedback so partner stays rendered in hallways & on stairs.
-        private const float CloseCullDistance = 0.38f;
+        // Balanced close-cull distance: prevents clipping inside partner mesh while staying visible in hallways.
+        private const float CloseCullDistance = 0.55f;
 
         // Bone indices for the 67-bindpose native OneBit/Human skeleton (verified live on Ship).
         private const int B_Hips = 0;
@@ -150,6 +150,46 @@ namespace ObraDinnCoop.Sync
         private static bool _isCulledClose;
         private static string _lastActiveScene = string.Empty;
         private static int _crewLayer = -1;
+        private static int _nativeBuildAttemptsThisScene;
+        private static float _nextNativeBuildRetryAt;
+        private static bool _loggedNativeBuildMiss;
+        private static bool _isPreloadingNativeRig;
+        private static bool _attemptedNativePreload;
+        private static string _preloadReturnMomentId = string.Empty;
+        private static float _preloadDeadline;
+
+        public static bool IsPreloadingNativeRig { get { return _isPreloadingNativeRig; } }
+
+        public static bool TryStartNativeRigPreload(string targetMomentId)
+        {
+            if (_usingNativeRig || _isPreloadingNativeRig || _attemptedNativePreload)
+            {
+                return false;
+            }
+            if (string.IsNullOrEmpty(targetMomentId) || !targetMomentId.StartsWith("d0", StringComparison.Ordinal))
+            {
+                return false;
+            }
+            _attemptedNativePreload = true;
+            _isPreloadingNativeRig = true;
+            _preloadReturnMomentId = targetMomentId;
+            _preloadDeadline = Time.realtimeSinceStartup + 6.0f;
+            _nativeBuildAttemptsThisScene = 0;
+            _nextNativeBuildRetryAt = 0f;
+            Plugin.LogInfo("RemotePlayerPuppet: preloading native OneBit/Human rig from Ship before entering '" + targetMomentId + "'.");
+            try
+            {
+                Monitor.BlackOut(15);
+            }
+            catch
+            {
+            }
+            using (ApplyGuard.Enter())
+            {
+                SceneManager.LoadScene("Ship", LoadSceneMode.Single);
+            }
+            return true;
+        }
 
         public static bool IsVisible { get { return _isVisible && !_isCulledClose; } }
         public static bool IsCulledClose { get { return _isCulledClose; } }
@@ -220,6 +260,13 @@ namespace ObraDinnCoop.Sync
             _fbLegRight = null;
             _watchIsNativeMesh = false;
             _triedNativeBuildThisScene = false;
+            _nativeBuildAttemptsThisScene = 0;
+            _nextNativeBuildRetryAt = 0f;
+            _loggedNativeBuildMiss = false;
+            _isPreloadingNativeRig = false;
+            _attemptedNativePreload = false;
+            _preloadReturnMomentId = string.Empty;
+            _preloadDeadline = 0f;
             _footstepSource = null;
             _footstepClips = null;
             _triedFootstepClips = false;
@@ -290,31 +337,86 @@ namespace ObraDinnCoop.Sync
         public static void Tick(float unscaledDt)
         {
             string activeScene = GetActiveSceneName();
+            if (_isPreloadingNativeRig)
+            {
+                try
+                {
+                    Monitor.BlackOut(10);
+                }
+                catch
+                {
+                }
+                bool finishPreload = false;
+                if (string.Equals(activeScene, "Ship", StringComparison.Ordinal))
+                {
+                    EnsureCreated();
+                    if (TryBuildNativeRigFromScene("Ship"))
+                    {
+                        _triedNativeBuildThisScene = true;
+                        finishPreload = true;
+                    }
+                }
+                if (!finishPreload && Time.realtimeSinceStartup >= _preloadDeadline)
+                {
+                    Plugin.LogWarning("RemotePlayerPuppet: native rig preload timed out; continuing to '" + _preloadReturnMomentId + "'.");
+                    finishPreload = true;
+                }
+                if (finishPreload)
+                {
+                    _isPreloadingNativeRig = false;
+                    string ret = _preloadReturnMomentId;
+                    _preloadReturnMomentId = string.Empty;
+                    if (!string.IsNullOrEmpty(ret))
+                    {
+                        using (ApplyGuard.Enter())
+                        {
+                            Game.LoadMomentScene(ret);
+                        }
+                    }
+                }
+                Hide();
+                return;
+            }
+
             bool sceneChanged = !string.Equals(_lastActiveScene, activeScene, StringComparison.Ordinal);
             if (sceneChanged)
             {
                 _lastActiveScene = activeScene;
                 _triedNativeBuildThisScene = false;
+                _nativeBuildAttemptsThisScene = 0;
+                _nextNativeBuildRetryAt = 0f;
+                _loggedNativeBuildMiss = false;
                 _triedFootstepClips = false;
                 _footstepClips = null;
             }
 
-            // Try to acquire/hot-swap to the native rigged OneBit/Human character as soon as Ship loads.
+            // Try to acquire/hot-swap to the native rigged OneBit/Human character in ANY play scene
+            // (including saves that resume directly inside a memory, bypassing Ship).
             if (!_usingNativeRig && !_triedNativeBuildThisScene && !IsNonPlayScene(activeScene))
             {
-                EnsureCreated();
-                if (TryBuildNativeRigFromScene(activeScene))
+                float nowRt = Time.realtimeSinceStartup;
+                if (nowRt >= _nextNativeBuildRetryAt)
                 {
-                    _triedNativeBuildThisScene = true;
-                }
-                else if (string.Equals(activeScene, "Ship", StringComparison.Ordinal))
-                {
-                    // Ship may still be spawning Ferry(Clone) on its first couple frames; retry until found.
-                    _triedNativeBuildThisScene = false;
-                }
-                else
-                {
-                    _triedNativeBuildThisScene = true;
+                    EnsureCreated();
+                    _nativeBuildAttemptsThisScene++;
+                    if (TryBuildNativeRigFromScene(activeScene))
+                    {
+                        _triedNativeBuildThisScene = true;
+                    }
+                    else if (_nativeBuildAttemptsThisScene >= 30)
+                    {
+                        _triedNativeBuildThisScene = true;
+                        LogNativeBuildDiagnostic(activeScene);
+                    }
+                    else
+                    {
+                        _nextNativeBuildRetryAt = nowRt + 0.5f;
+                        if (_nativeBuildAttemptsThisScene == 3 && !_loggedNativeBuildMiss)
+                        {
+                            _loggedNativeBuildMiss = true;
+                            LogNativeBuildDiagnostic(activeScene);
+                        }
+                    }
                 }
             }
 
@@ -350,7 +452,17 @@ namespace ObraDinnCoop.Sync
                 Vector3 delta = _currentPos - prevPos;
                 delta.y = 0f;
                 float instSpeed = delta.magnitude / dt;
-                if (instSpeed > 10f) instSpeed = 0f; // ignore snap jumps
+                Vector3 rem = _targetPos - _currentPos;
+                rem.y = 0f;
+                // Ignore packet-burst spikes and settle cleanly once close to target so limbs never thrash.
+                if (instSpeed > 5.5f || rem.sqrMagnitude < 0.0004f)
+                {
+                    instSpeed = 0f;
+                }
+                else
+                {
+                    instSpeed = Mathf.Min(instSpeed, 3.2f);
+                }
                 float speedAlpha = 1f - Mathf.Exp(-10f * dt);
                 _smoothedSpeed = Mathf.Lerp(_smoothedSpeed, instSpeed, speedAlpha);
             }
@@ -731,11 +843,12 @@ namespace ObraDinnCoop.Sync
                 return null;
             }
 
-            SkinnedMeshRenderer best = null;
+            SkinnedMeshRenderer bestInScene = null;
+            SkinnedMeshRenderer bestAnyAsset = null;
             for (int i = 0; i < all.Length; i++)
             {
                 SkinnedMeshRenderer smr = all[i];
-                if (smr == null || smr.gameObject == null || !smr.gameObject.scene.IsValid())
+                if (smr == null || smr.gameObject == null)
                 {
                     continue;
                 }
@@ -753,17 +866,55 @@ namespace ObraDinnCoop.Sync
                 {
                     continue;
                 }
-                if (!string.Equals(mat.shader.name, "OneBit/Human", StringComparison.Ordinal))
+                string shName = mat.shader.name ?? string.Empty;
+                if (!string.Equals(shName, "OneBit/Human", StringComparison.Ordinal))
                 {
                     continue;
                 }
-                best = smr;
-                if (string.Equals(smr.gameObject.name, "body1", StringComparison.OrdinalIgnoreCase))
+                if (smr.gameObject.scene.IsValid())
                 {
-                    break;
+                    bestInScene = smr;
+                    if (string.Equals(smr.gameObject.name, "body1", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return smr;
+                    }
+                }
+                else if (bestAnyAsset == null)
+                {
+                    bestAnyAsset = smr;
                 }
             }
-            return best;
+            return bestInScene != null ? bestInScene : bestAnyAsset;
+        }
+
+        private static void LogNativeBuildDiagnostic(string activeScene)
+        {
+            try
+            {
+                SkinnedMeshRenderer[] all = Resources.FindObjectsOfTypeAll<SkinnedMeshRenderer>();
+                int total = all != null ? all.Length : 0;
+                int human67 = 0;
+                string sample = string.Empty;
+                for (int i = 0; i < total; i++)
+                {
+                    SkinnedMeshRenderer smr = all[i];
+                    if (smr == null) continue;
+                    int bp = (smr.sharedMesh != null && smr.sharedMesh.bindposes != null) ? smr.sharedMesh.bindposes.Length : -1;
+                    string sh = (smr.sharedMaterial != null && smr.sharedMaterial.shader != null) ? smr.sharedMaterial.shader.name : "null";
+                    if (bp == ExpectedBoneCount && string.Equals(sh, "OneBit/Human", StringComparison.Ordinal))
+                    {
+                        human67++;
+                    }
+                    if (sample.Length < 220)
+                    {
+                        sample += (sample.Length > 0 ? ", " : "") + smr.name + "(bp=" + bp + ",sh=" + sh + ",sc=" + smr.gameObject.scene.IsValid() + ")";
+                    }
+                }
+                Plugin.LogWarning("RemotePlayerPuppet: native rig not yet found in '" + activeScene + "' (smrTotal=" + total + ", human67=" + human67 + ", sample=[" + sample + "]).");
+            }
+            catch
+            {
+            }
         }
 
         private static void TryCloneNativeWatchMesh()

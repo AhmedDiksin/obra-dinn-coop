@@ -208,7 +208,10 @@ namespace ObraDinnCoop.Sync
         private static bool _revealBarrierLocalReady;
         private static bool _revealBarrierRemoteReady;
         private static float _revealBarrierWaitStartTime;
+        private static readonly HashSet<string> _guestSpeculativeLocks = new HashSet<string>(StringComparer.Ordinal);
         private static bool _revealBarrierToastShown;
+        private static SaveData _lastTutorialSuppressSave;
+        private const float RevealWaitToastGraceSeconds = 0.8f;
         private static string _remoteRevealReadyMomentId = string.Empty;
         private static float _remoteRevealReadyAt = -100f;
         private static string _pendingRevealPageMomentId = string.Empty;
@@ -284,6 +287,11 @@ namespace ObraDinnCoop.Sync
             {
                 SyncShadowFacesFromSave();
             }
+            if (save != null && save != _lastTutorialSuppressSave && save.general != null)
+            {
+                _lastTutorialSuppressSave = save;
+                CanonicalState.SuppressAutoTutorials(save.general);
+            }
         }
 
         private static void SyncShadowFacesFromSave()
@@ -323,6 +331,8 @@ namespace ObraDinnCoop.Sync
             _initialized = false;
             _shadowFaces.Clear();
             _shadowSaveInstance = null;
+            _guestSpeculativeLocks.Clear();
+            _lastTutorialSuppressSave = null;
 
             _completedRevealMoments.Clear();
             _deferredRemoteReveals.Clear();
@@ -348,6 +358,7 @@ namespace ObraDinnCoop.Sync
         private static void HandlePeerDisconnected()
         {
             _completedRevealMoments.Clear();
+            _guestSpeculativeLocks.Clear();
             ClearPartnerPageState();
             _lastSentPageId = string.Empty;
             _lastNavPageId = string.Empty;
@@ -822,7 +833,7 @@ namespace ObraDinnCoop.Sync
                     {
                         { "momentId", _revealBarrierMomentId }
                     });
-                    if (!_revealBarrierRemoteReady && !_revealBarrierToastShown)
+                    if (!_revealBarrierRemoteReady && !_revealBarrierToastShown && (now - _revealBarrierWaitStartTime) >= RevealWaitToastGraceSeconds)
                     {
                         _revealBarrierToastShown = true;
                         EmitToast("Waiting for " + GetPartnerDisplayName() + " to finish Logbook reveal...");
@@ -839,6 +850,11 @@ namespace ObraDinnCoop.Sync
                 else if ((now - _revealBarrierWaitStartTime) >= RevealBarrierTimeoutSeconds)
                 {
                     ReleaseRevealBarrier("timeout");
+                }
+                else if (!_revealBarrierToastShown && (now - _revealBarrierWaitStartTime) >= RevealWaitToastGraceSeconds)
+                {
+                    _revealBarrierToastShown = true;
+                    EmitToast("Waiting for " + GetPartnerDisplayName() + " to finish Logbook reveal...");
                 }
             }
         }
@@ -1764,6 +1780,7 @@ namespace ObraDinnCoop.Sync
             SessionManager.FateRevision = revision;
 
             List<string> newlyLockedLocal = new List<string>();
+            List<string> alreadySpeculativelyLocked = new List<string>();
             int actualChanged = 0;
             using (ApplyGuard.Enter())
             {
@@ -1779,10 +1796,19 @@ namespace ObraDinnCoop.Sync
                     {
                         continue;
                     }
+                    bool wasSpeculative = _guestSpeculativeLocks.Remove(fe.Id);
                     if (local.markedCorrect && !fe.MarkedCorrect)
                     {
-                        // Monotone lock invariant.
-                        continue;
+                        if (wasSpeculative)
+                        {
+                            // Host disagreed with Guest's unconfirmed speculative lock — roll back cleanly.
+                            local.markedCorrect = false;
+                        }
+                        else
+                        {
+                            // Monotone lock invariant for confirmed locks.
+                            continue;
+                        }
                     }
 
                     bool wasLocked = local.markedCorrect;
@@ -1813,7 +1839,11 @@ namespace ObraDinnCoop.Sync
                     if (fe.MarkedCorrect)
                     {
                         local.markedCorrect = true;
-                        if (!wasLocked && !newlyLockedLocal.Contains(fe.Id))
+                        if (wasSpeculative)
+                        {
+                            alreadySpeculativelyLocked.Add(fe.Id);
+                        }
+                        else if (!wasLocked && !newlyLockedLocal.Contains(fe.Id))
                         {
                             newlyLockedLocal.Add(fe.Id);
                         }
@@ -1824,20 +1854,28 @@ namespace ObraDinnCoop.Sync
                 {
                     string lid = lockIds[i];
                     if (string.IsNullOrEmpty(lid)) continue;
+                    bool wasSpeculative = _guestSpeculativeLocks.Remove(lid);
                     SaveData.FaceData local = SaveData.it.face[lid];
                     if (local != null)
                     {
                         bool wasLocked = local.markedCorrect;
                         local.markedCorrect = true;
                         ClearDuplicateNameOnOtherUnlockedFaces(lid, lid, null);
-                        if (!wasLocked && !newlyLockedLocal.Contains(lid))
+                        if (wasSpeculative)
+                        {
+                            if (!alreadySpeculativelyLocked.Contains(lid))
+                            {
+                                alreadySpeculativelyLocked.Add(lid);
+                            }
+                        }
+                        else if (!wasLocked && !newlyLockedLocal.Contains(lid))
                         {
                             newlyLockedLocal.Add(lid);
                         }
                     }
                 }
 
-                RefreshOpenBook(newlyLockedLocal.Count > 0 || lockIds.Count > 0);
+                RefreshOpenBook(newlyLockedLocal.Count > 0 || (lockIds.Count > 0 && alreadySpeculativelyLocked.Count < lockIds.Count));
                 SyncShadowFacesFromSave();
             }
 
@@ -1853,7 +1891,7 @@ namespace ObraDinnCoop.Sync
             {
                 EmitToast("Confirmed " + newlyLockedLocal.Count + " fate(s)!");
             }
-            else if (authorIsHost && actualChanged > 0)
+            else if (authorIsHost && actualChanged > 0 && alreadySpeculativelyLocked.Count == 0)
             {
                 EmitPartnerFateToast(actualChanged);
             }
@@ -2314,15 +2352,12 @@ namespace ObraDinnCoop.Sync
 
                         if (afterName != before.NameId || afterFate != before.FateId || afterLocked != before.MarkedCorrect)
                         {
-                            // Host is authoritative for locking fates: revert any speculative local
-                            // markedCorrect lock on Guest so concurrent edits cannot permanently desync.
+                            // Host is authoritative for locking fates: keep Guest's UI locked speculatively
+                            // to eliminate the 100ms flicker, send MarkedCorrect=false to Host, and let
+                            // HandleFateStateBroadcast confirm or roll back cleanly.
                             if (!SessionManager.IsHost && !before.MarkedCorrect && afterLocked)
                             {
-                                SaveData.FaceData mut = SaveData.it.face[before.Id];
-                                if (mut != null)
-                                {
-                                    mut.markedCorrect = false;
-                                }
+                                _guestSpeculativeLocks.Add(before.Id);
                                 afterLocked = false;
                             }
 
@@ -2603,6 +2638,24 @@ namespace ObraDinnCoop.Sync
                     return;
                 }
                 BroadcastBookReveal(RevealKindChapter, disasterId);
+            }
+        }
+
+        [HarmonyPatch(typeof(Book), "OnEnable")]
+        private static class Patch_BookOnEnableSuppressTutorials
+        {
+            private static void Prefix()
+            {
+                try
+                {
+                    if (SaveData.it != null && SaveData.it.general != null)
+                    {
+                        CanonicalState.SuppressAutoTutorials(SaveData.it.general);
+                    }
+                }
+                catch
+                {
+                }
             }
         }
     }

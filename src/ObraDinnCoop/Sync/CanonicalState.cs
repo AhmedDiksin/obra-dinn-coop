@@ -4,6 +4,7 @@ using System.IO;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
+using ObraDinnCoop.Net;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -18,6 +19,12 @@ namespace ObraDinnCoop.Sync
         public bool OfficeHaveRevealedBook;
         public bool OfficeEndedOnce;
         public string BookmarkCrewId = string.Empty;
+
+        // Non-hashed navigation context for Ship return spawn & GhostReveal consistency.
+        public string LastVisitedMomentId = string.Empty;
+        public bool ExploringSpotValid;
+        public Vector3 ExploringSpotFootPos;
+        public Quaternion ExploringSpotLook = Quaternion.identity;
 
         public List<string> Inventory = new List<string>();
         public List<StatEntry> Stats = new List<StatEntry>();
@@ -222,6 +229,10 @@ namespace ObraDinnCoop.Sync
                         snap.OfficeHaveRevealedBook = gen.officeHaveRevealedBook;
                         snap.OfficeEndedOnce = gen.officeEndedOnce;
                         snap.BookmarkCrewId = gen.bookBookmarkedCrewId ?? string.Empty;
+                        snap.LastVisitedMomentId = gen.lastVisitedMomentId ?? string.Empty;
+                        snap.ExploringSpotValid = gen.exploringPlayerSpotValid;
+                        snap.ExploringSpotFootPos = gen.exploringPlayerSpotFootPos;
+                        snap.ExploringSpotLook = gen.exploringPlayerSpotLook;
                     }
                 }
                 catch
@@ -469,6 +480,29 @@ namespace ObraDinnCoop.Sync
                     gen.officeHaveRevealedBook = snap.OfficeHaveRevealedBook;
                     gen.officeEndedOnce = snap.OfficeEndedOnce;
                     gen.bookBookmarkedCrewId = snap.BookmarkCrewId ?? string.Empty;
+
+                    // Keep lastVisitedMomentId aligned so GhostReveal & watch dial agree across peers.
+                    if (!string.IsNullOrEmpty(snap.LastVisitedMomentId))
+                    {
+                        gen.lastVisitedMomentId = snap.LastVisitedMomentId;
+                    }
+
+                    // Suppress automatic Logbook tutorials (players can still click '?' anytime).
+                    SuppressAutoTutorials(gen);
+
+                    // If Host is aboard the Ship (not in the rowboat) and Guest lacks a valid on-deck
+                    // spot (e.g. fresh save or joined inside a memory), seed Guest's exploring spot so
+                    // returning to Ship lands on deck right away instead of the initial rowboat.
+                    if (!SessionManager.IsHost
+                        && string.Equals(snap.ActiveScene, "Ship", StringComparison.Ordinal)
+                        && snap.ExploringSpotValid
+                        && snap.ExploringSpotFootPos.y > -1.0f
+                        && (!gen.exploringPlayerSpotValid || gen.exploringPlayerSpotFootPos.y < -1.0f))
+                    {
+                        gen.exploringPlayerSpotValid = true;
+                        gen.exploringPlayerSpotFootPos = snap.ExploringSpotFootPos;
+                        gen.exploringPlayerSpotLook = snap.ExploringSpotLook;
+                    }
                 }
 
                 // Apply inventory in place.
@@ -653,6 +687,20 @@ namespace ObraDinnCoop.Sync
                 if (p.Used) bits |= 2;
                 bw.Write(bits);
             }
+
+            // Optional trailing navigation context (non-hashed; tolerated if absent on older peers).
+            bw.Write(snap.LastVisitedMomentId ?? string.Empty);
+            bw.Write(snap.ExploringSpotValid);
+            if (snap.ExploringSpotValid)
+            {
+                bw.Write(snap.ExploringSpotFootPos.x);
+                bw.Write(snap.ExploringSpotFootPos.y);
+                bw.Write(snap.ExploringSpotFootPos.z);
+                bw.Write(snap.ExploringSpotLook.x);
+                bw.Write(snap.ExploringSpotLook.y);
+                bw.Write(snap.ExploringSpotLook.z);
+                bw.Write(snap.ExploringSpotLook.w);
+            }
         }
 
         public static CanonicalSnapshot ReadSnapshot(BinaryReader br)
@@ -730,8 +778,42 @@ namespace ObraDinnCoop.Sync
                 snap.Props.Add(p);
             }
 
+            if (br.BaseStream.Position < br.BaseStream.Length)
+            {
+                snap.LastVisitedMomentId = br.ReadString();
+            }
+            if (br.BaseStream.Position < br.BaseStream.Length)
+            {
+                snap.ExploringSpotValid = br.ReadBoolean();
+                if (snap.ExploringSpotValid && (br.BaseStream.Length - br.BaseStream.Position) >= 28)
+                {
+                    snap.ExploringSpotFootPos = new Vector3(br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
+                    snap.ExploringSpotLook = new Quaternion(br.ReadSingle(), br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
+                }
+                else
+                {
+                    snap.ExploringSpotValid = false;
+                }
+            }
+
             snap.ComputeHashes();
             return snap;
+        }
+
+        public static void SuppressAutoTutorials(SaveData.GeneralData gen)
+        {
+            if (gen == null)
+            {
+                return;
+            }
+            gen.helpedBookUsage = true;
+            gen.helpedBookFaceBlur = true;
+            gen.helpedBookFaceClear = true;
+            gen.helpedBookFatesCheck = true;
+            gen.helpedBookDifficulty = true;
+            gen.helpedBookBookmarks = true;
+            gen.helpedZoomBook = true;
+            gen.helpedWatchBook = true;
         }
 
         internal static string SerializeWorldJson(CanonicalSnapshot s)
