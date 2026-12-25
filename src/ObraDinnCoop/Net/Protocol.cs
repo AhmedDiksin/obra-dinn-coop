@@ -25,6 +25,8 @@ namespace ObraDinnCoop.Net
         BookRevealUpdate = 0x33,
         BookRevealReady = 0x34,
         BookPageUpdate = 0x35,
+        BookFocusUpdate = 0x36,
+        BookPing = 0x37,
 
         SceneTransitionRequest = 0x40,
         SceneTransitionCommand = 0x41,

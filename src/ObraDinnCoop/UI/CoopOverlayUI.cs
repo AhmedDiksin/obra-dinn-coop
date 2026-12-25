@@ -86,6 +86,8 @@ namespace ObraDinnCoop.UI
         private static GUIStyle _styleWorldTag;
         private static GUIStyle _styleToast;
         private static bool _stylesBuilt;
+        private static int _lastBuiltScreenHeight;
+        private static float _uiScale = 1f;
 
         public static bool ShowHudPill { get { return _showHudPill; } }
 
@@ -243,8 +245,8 @@ namespace ObraDinnCoop.UI
                 _showHudPill = !_showHudPill;
             }
 
-            // One-button Follow Partner's Book command (R3 on controller / F on keyboard).
-            // Works both while exploring (opens Book & flips to partner's page) and inside the Book.
+            // One-button Follow Partner's Book / Jump to Pinged Portrait command (R3 on controller / F on keyboard).
+            // Works both while exploring (opens Book & flips to partner's page/ping) and inside the Book.
             if (!IsCapturingInput && !CoopNativeMenu.IsOpen && BookSync.CanFollowPartnerBookNow())
             {
                 if (FocusAndInput.ConsumeFollowBookPressed())
@@ -252,14 +254,22 @@ namespace ObraDinnCoop.UI
                     string scene = GetActiveSceneName();
                     if (!string.Equals(scene, "Pause", StringComparison.Ordinal))
                     {
-                        BookSync.FollowPartnerBookNow(false);
+                        if (BookSync.HasActiveRemoteBookPing())
+                        {
+                            BookSync.JumpToActiveBookPing(false);
+                        }
+                        else
+                        {
+                            BookSync.FollowPartnerBookNow(false);
+                        }
                     }
                 }
             }
 
-            // Quick-open chat input with T when connected and not already typing (keyboard).
+            // Quick-open chat input with T when connected during play/book (never over Title or Pause menus).
             if ((Input.GetKeyDown(KeyCode.T) || FocusAndInput.ConsumeSyntheticKeyDown(KeyCode.T)) &&
-                SessionManager.IsConnected && !IsCapturingInput && !CoopNativeMenu.IsOpen)
+                SessionManager.IsConnected && !IsCapturingInput && !CoopNativeMenu.IsOpen && !IsPauseMenuOpen() &&
+                !RemotePlayerPuppet.IsNonPlayScene(GetActiveSceneName()))
             {
                 _chatOpen = true;
                 _focusChatNextGui = true;
@@ -314,8 +324,8 @@ namespace ObraDinnCoop.UI
                 DrawWorldLabels();
             }
 
-            // Spoiler-free partner Logbook notification & on-command Follow prompt pill (bottom-right).
-            if (SessionManager.IsConnected && BookSync.PartnerBookOpen && !CoopNativeMenu.IsOpen && !pauseOpen && (bookOpen || !inNonPlay))
+            // Spoiler-free partner Logbook notification & on-command Follow / Jump-to-Ping prompt pill (bottom-right).
+            if (SessionManager.IsConnected && (BookSync.PartnerBookOpen || BookSync.HasActiveRemoteBookPing()) && !CoopNativeMenu.IsOpen && !pauseOpen && (bookOpen || !inNonPlay))
             {
                 DrawPartnerBookNotification(bookOpen);
             }
@@ -324,6 +334,16 @@ namespace ObraDinnCoop.UI
             if (SessionManager.IsConnected && _showHudPill && !CoopNativeMenu.IsOpen && !pauseOpen)
             {
                 DrawStatusPill(_lastHudStatusRect, statusText);
+            }
+
+            // Persistent 1-bit sync banner when waiting at exit door or Logbook reveal barrier.
+            if (SessionManager.IsConnected && !CoopNativeMenu.IsOpen && !pauseOpen && !inNonPlay)
+            {
+                string barrierText = MemorySync.GetActiveBarrierBannerText();
+                if (!string.IsNullOrEmpty(barrierText))
+                {
+                    DrawBarrierBanner(barrierText);
+                }
             }
 
             // Fading bottom-left toast stack.
@@ -383,7 +403,15 @@ namespace ObraDinnCoop.UI
             string text;
             bool highlighted = false;
 
-            if (BookSync.FollowPartnerPage)
+            BookSync.ActiveBookPing remotePing = BookSync.GetActiveBookPingForDisplay();
+            if (remotePing != null && !remotePing.IsLocal && !(localBookOpen && BookFocusOverlay.IsActivePingVisibleOnScreen()))
+            {
+                string pingLabel = string.IsNullOrEmpty(remotePing.Label) ? "Logbook" : remotePing.Label;
+                string sender = string.IsNullOrEmpty(remotePing.SenderNick) ? peerNick : remotePing.SenderNick;
+                text = string.Format("{0} pinged {1}  [{2}] View", sender, pingLabel, promptKey);
+                highlighted = true;
+            }
+            else if (BookSync.FollowPartnerPage)
             {
                 text = "Partner: " + label + " [AUTO]";
             }
@@ -404,11 +432,28 @@ namespace ObraDinnCoop.UI
 
             GUIContent gc = new GUIContent(text);
             Vector2 sz = _stylePill.CalcSize(gc);
-            float w = Mathf.Min(sz.x + 20f, Screen.width * 0.65f);
-            float h = highlighted ? 28f : 24f;
-            Rect r = new Rect(Screen.width - w - 12f, Screen.height - h - 12f, w, h);
+            float padX = Mathf.Round(20f * _uiScale);
+            float margin = Mathf.Round(12f * _uiScale);
+            float border = Mathf.Max(1f, Mathf.Round((highlighted ? 2f : 1f) * _uiScale));
+            float w = Mathf.Min(sz.x + padX, Screen.width * 0.65f);
+            float h = Mathf.Round((highlighted ? 28f : 24f) * _uiScale);
+            Rect r = new Rect(Screen.width - w - margin, Screen.height - h - margin, w, h);
 
-            DrawBorderedBox(r, highlighted ? _texHighlightBg : _texPillBg, _texCream, highlighted ? 2f : 1f);
+            DrawBorderedBox(r, highlighted ? _texHighlightBg : _texPillBg, _texCream, border);
+            GUI.Label(r, gc, _stylePill);
+        }
+
+        private static void DrawBarrierBanner(string text)
+        {
+            GUIContent gc = new GUIContent(text);
+            Vector2 sz = _stylePill.CalcSize(gc);
+            float padX = Mathf.Round(24f * _uiScale);
+            float h = Mathf.Round(28f * _uiScale);
+            float margin = Mathf.Round(16f * _uiScale);
+            float border = Mathf.Max(1f, Mathf.Round(1.5f * _uiScale));
+            float w = Mathf.Min(sz.x + padX, Screen.width * 0.72f);
+            Rect r = new Rect((Screen.width - w) * 0.5f, Screen.height - h - margin, w, h);
+            DrawBorderedBox(r, _texHighlightBg, _texCream, border);
             GUI.Label(r, gc, _stylePill);
         }
 
@@ -421,9 +466,11 @@ namespace ObraDinnCoop.UI
 
             text = string.Format("CO-OP | {0}: {1} ({2}) | {3} ms", peerNick, pScene, held, rtt);
             Vector2 size = _stylePill.CalcSize(new GUIContent(text));
-            float w = size.x + 18f;
-            float h = 24f;
-            return new Rect(Screen.width - w - 12f, 12f, w, h);
+            float padX = Mathf.Round(18f * _uiScale);
+            float margin = Mathf.Round(12f * _uiScale);
+            float w = size.x + padX;
+            float h = Mathf.Round(24f * _uiScale);
+            return new Rect(Screen.width - w - margin, margin, w, h);
         }
 
         private static bool OverlapsHudStatus(Rect r, float pad)
@@ -442,7 +489,8 @@ namespace ObraDinnCoop.UI
 
         private static void DrawStatusPill(Rect r, string text)
         {
-            DrawBorderedBox(r, _texPillBg, _texCream, 1f);
+            float border = Mathf.Max(1f, Mathf.Round(_uiScale));
+            DrawBorderedBox(r, _texPillBg, _texCream, border);
             GUI.Label(r, text, _stylePill);
         }
 
@@ -488,10 +536,14 @@ namespace ObraDinnCoop.UI
             float spY = vp.y * Screen.height;
 
             Vector2 sz = _styleWorldTag.CalcSize(new GUIContent(text));
-            float w = sz.x + 10f;
-            float h = sz.y + 4f;
-            float guiX = Mathf.Clamp(spX - w * 0.5f, 4f, Screen.width - w - 4f);
-            float guiY = Mathf.Clamp((Screen.height - spY) - h, 4f, Screen.height - h - 4f);
+            float padX = Mathf.Round(10f * _uiScale);
+            float padY = Mathf.Round(4f * _uiScale);
+            float edge = Mathf.Round(4f * _uiScale);
+            float border = Mathf.Max(1f, Mathf.Round(_uiScale));
+            float w = sz.x + padX;
+            float h = sz.y + padY;
+            float guiX = Mathf.Clamp(spX - w * 0.5f, edge, Screen.width - w - edge);
+            float guiY = Mathf.Clamp((Screen.height - spY) - h, edge, Screen.height - h - edge);
             Rect r = new Rect(guiX, guiY, w, h);
 
             if (avoidOverlap)
@@ -501,17 +553,17 @@ namespace ObraDinnCoop.UI
                     Rect existing = _drawnWorldTagRects[i];
                     if (r.Overlaps(existing))
                     {
-                        r.y = Mathf.Clamp(existing.y - h - 4f, 4f, Screen.height - h - 4f);
+                        r.y = Mathf.Clamp(existing.y - h - edge, edge, Screen.height - h - edge);
                     }
                 }
             }
 
-            if (OverlapsHudStatus(r, 4f))
+            if (OverlapsHudStatus(r, edge))
             {
                 return;
             }
 
-            DrawBorderedBox(r, _texPillBg, _texCream, 1f);
+            DrawBorderedBox(r, _texPillBg, _texCream, border);
             GUI.Label(r, text, _styleWorldTag);
             _drawnWorldTagRects.Add(r);
         }
@@ -567,12 +619,16 @@ namespace ObraDinnCoop.UI
             }
 
             Vector2 sz = _styleWorldTag.CalcSize(new GUIContent(text));
-            float w = sz.x + 12f;
-            float h = sz.y + 6f;
-            float minX = 12f + w * 0.5f;
-            float maxX = Mathf.Max(minX, Screen.width - 12f - w * 0.5f);
-            float minY = 12f + h * 0.5f;
-            float maxY = Mathf.Max(minY, Screen.height - 12f - h * 0.5f);
+            float padX = Mathf.Round(12f * _uiScale);
+            float padY = Mathf.Round(6f * _uiScale);
+            float edge = Mathf.Round(12f * _uiScale);
+            float border = Mathf.Max(1f, Mathf.Round(_uiScale));
+            float w = sz.x + padX;
+            float h = sz.y + padY;
+            float minX = edge + w * 0.5f;
+            float maxX = Mathf.Max(minX, Screen.width - edge - w * 0.5f);
+            float minY = edge + h * 0.5f;
+            float maxY = Mathf.Max(minY, Screen.height - edge - h * 0.5f);
             float halfW = Mathf.Max(1f, (maxX - minX) * 0.5f);
             float halfH = Mathf.Max(1f, (maxY - minY) * 0.5f);
 
@@ -584,12 +640,12 @@ namespace ObraDinnCoop.UI
             float centerY = Mathf.Clamp(cy + dy * s, minY, maxY);
             Rect r = new Rect(centerX - w * 0.5f, centerY - h * 0.5f, w, h);
 
-            if (OverlapsHudStatus(r, 4f))
+            if (OverlapsHudStatus(r, Mathf.Round(4f * _uiScale)))
             {
-                r.y = Mathf.Clamp(_lastHudStatusRect.yMax + 8f, 12f, Mathf.Max(12f, Screen.height - h - 12f));
+                r.y = Mathf.Clamp(_lastHudStatusRect.yMax + Mathf.Round(8f * _uiScale), edge, Mathf.Max(edge, Screen.height - h - edge));
             }
 
-            DrawBorderedBox(r, _texPillBg, _texCream, 1f);
+            DrawBorderedBox(r, _texPillBg, _texCream, border);
             GUI.Label(r, text, _styleWorldTag);
         }
 
@@ -623,18 +679,25 @@ namespace ObraDinnCoop.UI
 
                 GUIContent gc = new GUIContent(t.Text);
                 Vector2 sz = _styleToast.CalcSize(gc);
-                float w = Mathf.Min(Mathf.Max(180f, sz.x + 18f), Screen.width * 0.55f);
-                float h = 24f;
-                float y = Screen.height - 16f - h - visibleIndex * (h + 6f);
+                float padX = Mathf.Round(18f * _uiScale);
+                float minW = Mathf.Round(180f * _uiScale);
+                float w = Mathf.Min(Mathf.Max(minW, sz.x + padX), Screen.width * 0.55f);
+                float h = Mathf.Round(24f * _uiScale);
+                float gap = Mathf.Round(6f * _uiScale);
+                float marginX = Mathf.Round(14f * _uiScale);
+                float marginY = Mathf.Round(16f * _uiScale);
+                float y = Screen.height - marginY - h - visibleIndex * (h + gap);
                 if (_chatOpen)
                 {
-                    y -= 42f;
+                    y -= Mathf.Round(42f * _uiScale);
                 }
-                Rect r = new Rect(14f, y, w, h);
+                Rect r = new Rect(marginX, y, w, h);
+                float border = Mathf.Max(1f, Mathf.Round(_uiScale));
+                float textInset = Mathf.Round(8f * _uiScale);
 
                 GUI.color = new Color(1f, 1f, 1f, alpha);
-                DrawBorderedBox(r, _texPillBg, _texCream, 1f);
-                GUI.Label(new Rect(r.x + 8f, r.y, r.width - 12f, r.height), gc, _styleToast);
+                DrawBorderedBox(r, _texPillBg, _texCream, border);
+                GUI.Label(new Rect(r.x + textInset, r.y, r.width - textInset * 1.5f, r.height), gc, _styleToast);
                 visibleIndex++;
             }
 
@@ -1029,21 +1092,31 @@ namespace ObraDinnCoop.UI
 
         private static void EnsureStyles()
         {
-            if (_stylesBuilt && _texBg != null)
+            int curH = Screen.height;
+            float wantScale = Mathf.Clamp(curH / 720f, 1.0f, 2.25f);
+            if (_stylesBuilt && _texBg != null && _lastBuiltScreenHeight == curH)
             {
                 return;
             }
+            _lastBuiltScreenHeight = curH;
+            _uiScale = wantScale;
 
-            _texBg = MakeTex(ColBg);
-            _texPillBg = MakeTex(ColPillBg);
-            _texHighlightBg = MakeTex(ColHighlightBg);
-            _texCream = MakeTex(ColCream);
-            _texInputBg = MakeTex(ColInputBg);
-            _texBtnBg = MakeTex(ColBtnBg);
-            _texBtnHover = MakeTex(ColBtnHover);
+            if (_texBg == null)
+            {
+                _texBg = MakeTex(ColBg);
+                _texPillBg = MakeTex(ColPillBg);
+                _texHighlightBg = MakeTex(ColHighlightBg);
+                _texCream = MakeTex(ColCream);
+                _texInputBg = MakeTex(ColInputBg);
+                _texBtnBg = MakeTex(ColBtnBg);
+                _texBtnHover = MakeTex(ColBtnHover);
+            }
+
+            int baseFont = Mathf.RoundToInt(12f * _uiScale);
+            int smallFont = Mathf.RoundToInt(11f * _uiScale);
 
             _styleLabel = new GUIStyle(GUI.skin.label);
-            _styleLabel.fontSize = 12;
+            _styleLabel.fontSize = baseFont;
             _styleLabel.normal.textColor = ColCream;
             _styleLabel.wordWrap = false;
             _styleLabel.clipping = TextClipping.Clip;
@@ -1055,7 +1128,7 @@ namespace ObraDinnCoop.UI
             _styleLabelMuted.normal.textColor = ColMuted;
 
             _styleButton = new GUIStyle(GUI.skin.button);
-            _styleButton.fontSize = 11;
+            _styleButton.fontSize = smallFont;
             _styleButton.fontStyle = FontStyle.Bold;
             _styleButton.normal.background = _texBtnBg;
             _styleButton.normal.textColor = ColCream;
@@ -1068,7 +1141,7 @@ namespace ObraDinnCoop.UI
             _styleButton.border = new RectOffset(1, 1, 1, 1);
 
             _styleField = new GUIStyle(GUI.skin.textField);
-            _styleField.fontSize = 12;
+            _styleField.fontSize = baseFont;
             _styleField.normal.background = _texInputBg;
             _styleField.normal.textColor = ColCream;
             _styleField.focused.background = _texInputBg;
@@ -1078,16 +1151,16 @@ namespace ObraDinnCoop.UI
             _stylePill = new GUIStyle(_styleLabel);
             _stylePill.alignment = TextAnchor.MiddleCenter;
             _stylePill.fontStyle = FontStyle.Bold;
-            _stylePill.fontSize = 11;
+            _stylePill.fontSize = smallFont;
 
             _styleWorldTag = new GUIStyle(_styleLabel);
             _styleWorldTag.alignment = TextAnchor.MiddleCenter;
             _styleWorldTag.fontStyle = FontStyle.Bold;
-            _styleWorldTag.fontSize = 11;
+            _styleWorldTag.fontSize = smallFont;
 
             _styleToast = new GUIStyle(_styleLabel);
             _styleToast.alignment = TextAnchor.MiddleLeft;
-            _styleToast.fontSize = 11;
+            _styleToast.fontSize = smallFont;
 
             _stylesBuilt = true;
         }

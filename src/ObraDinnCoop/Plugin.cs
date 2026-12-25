@@ -257,6 +257,14 @@ namespace ObraDinnCoop
 
             try
             {
+                BookFocusOverlay.Shutdown();
+            }
+            catch
+            {
+            }
+
+            try
+            {
                 CoopOverlayUI.Shutdown();
             }
             catch
@@ -372,6 +380,18 @@ namespace ObraDinnCoop
                 _lastRealtime = now;
             }
             Plugin.PumpFrame();
+        }
+
+        private void LateUpdate()
+        {
+            try
+            {
+                BookFocusOverlay.LateTick();
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogError("BookFocusOverlay.LateTick failed: " + ex);
+            }
         }
 
         private void OnGUI()

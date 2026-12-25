@@ -7,6 +7,7 @@ using ObraDinnCoop.Net;
 using ObraDinnCoop.Steam;
 using ObraDinnCoop.Sync;
 using UnityEngine;
+using UnityEngine.EventSystems;
 using UnityEngine.SceneManagement;
 using UnityEngine.UI;
 
@@ -46,6 +47,7 @@ namespace ObraDinnCoop.UI
         private static bool _refreshQueued;
         private static float _nextAutoRefreshAt;
         private static bool _suppressOnItemClose;
+        private static string _lastRenderedSpecSig = string.Empty;
 
         // Cached reflection fields for TitleRoot & SettingsMenu internals.
         private static FieldInfo _fiTitleSettingsMenu;
@@ -53,6 +55,9 @@ namespace ObraDinnCoop.UI
         private static FieldInfo _fiSettingsAudioKit;
         private static FieldInfo _fiSettingsPageTemplate;
         private static FieldInfo _fiListPanelSpec;
+        private static FieldInfo _fiListPanelButtons;
+        private static FieldInfo _fiListPanelCurPage;
+        private static FieldInfo _fiListPanelNumItemsPerPage;
         private static bool _reflectionResolved;
 
         // Optional minimal single-line keyboard prompt (ONLY when user chooses "Enter IP or Code...").
@@ -143,6 +148,9 @@ namespace ObraDinnCoop.UI
             _fiSettingsAudioKit = typeof(SettingsMenu).GetField("audioKit", flags);
             _fiSettingsPageTemplate = typeof(SettingsMenu).GetField("pageTemplate", flags);
             _fiListPanelSpec = typeof(ListPanel).GetField("spec", flags);
+            _fiListPanelButtons = typeof(ListPanel).GetField("listButtons", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            _fiListPanelCurPage = typeof(ListPanel).GetField("curPage", flags);
+            _fiListPanelNumItemsPerPage = typeof(ListPanel).GetField("numItemsPerPage", flags);
         }
 
         public static void Tick()
@@ -341,7 +349,12 @@ namespace ObraDinnCoop.UI
             _activeHost = ctx;
             _menuOpen = true;
             _textPromptOpen = false;
+            _lastRenderedSpecSig = string.Empty;
             ctx.PageTemplate.interactable = false;
+            if (ctx.CoopButton != null)
+            {
+                ctx.CoopButton.interactable = false;
+            }
             PlaySound(ctx, "popup-open");
             OpenSubmenu(submenu, false);
         }
@@ -353,6 +366,7 @@ namespace ObraDinnCoop.UI
             _textPromptOpen = false;
             _activeSubmenu = Submenu.Root;
             _activeHost = null;
+            _lastRenderedSpecSig = string.Empty;
 
             if (ctx != null)
             {
@@ -363,6 +377,10 @@ namespace ObraDinnCoop.UI
                 if (ctx.PageTemplate != null)
                 {
                     ctx.PageTemplate.interactable = true;
+                    if (ctx.CoopButton != null)
+                    {
+                        ctx.CoopButton.interactable = true;
+                    }
                     if (ctx.CoopButton != null && ctx.CoopButton.isActiveAndEnabled)
                     {
                         SelectionHelper.SetCurrent(ctx.CoopButton);
@@ -375,17 +393,109 @@ namespace ObraDinnCoop.UI
             }
         }
 
+        private static string GetSelectedItemKey(ListPanel lp)
+        {
+            if (lp == null || lp.curSpec == null || lp.curSpec.items == null)
+            {
+                return string.Empty;
+            }
+            int idx = lp.selectedIndex;
+            try
+            {
+                GameObject selGo = EventSystem.current != null ? EventSystem.current.currentSelectedGameObject : null;
+                if (selGo != null && _fiListPanelButtons != null)
+                {
+                    List<ListButton> btns = _fiListPanelButtons.GetValue(lp) as List<ListButton>;
+                    int curPage = _fiListPanelCurPage != null ? (int)_fiListPanelCurPage.GetValue(lp) : 0;
+                    int perPage = _fiListPanelNumItemsPerPage != null ? (int)_fiListPanelNumItemsPerPage.GetValue(lp) : 0;
+                    if (btns != null)
+                    {
+                        for (int i = 0; i < btns.Count; i++)
+                        {
+                            if (btns[i] != null && btns[i].button != null && btns[i].button.gameObject == selGo)
+                            {
+                                idx = curPage * perPage + i;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            if (idx >= 0 && idx < lp.curSpec.items.Count && lp.curSpec.items[idx] != null && lp.curSpec.items[idx].texts != null && lp.curSpec.items[idx].texts.Length > 0)
+            {
+                return ExtractSelectionKey(lp.curSpec.items[idx].texts[0]);
+            }
+            return string.Empty;
+        }
+
+        private static string ExtractSelectionKey(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return string.Empty;
+            }
+            int colon = text.IndexOf(':');
+            if (colon > 0)
+            {
+                return text.Substring(0, colon);
+            }
+            int paren = text.IndexOf(" (", StringComparison.Ordinal);
+            if (paren > 0)
+            {
+                return text.Substring(0, paren);
+            }
+            return text;
+        }
+
+        private static string BuildSpecSignature(Submenu submenu, ListPanel.Spec spec)
+        {
+            System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            sb.Append((int)submenu).Append('|').Append(spec.title ?? string.Empty);
+            if (spec.items != null)
+            {
+                for (int i = 0; i < spec.items.Count; i++)
+                {
+                    ListPanel.Item it = spec.items[i];
+                    sb.Append('\n');
+                    if (it != null)
+                    {
+                        sb.Append(it.grey ? 'g' : 'a');
+                        if (it.texts != null)
+                        {
+                            for (int c = 0; c < it.texts.Length; c++)
+                            {
+                                sb.Append('\t').Append(it.texts[c] ?? string.Empty);
+                            }
+                        }
+                    }
+                }
+            }
+            return sb.ToString();
+        }
+
         private static void OpenSubmenu(Submenu submenu, bool preserveIndex)
         {
             if (_activeHost == null || _activeHost.ListPanel == null)
             {
                 return;
             }
-            int prevIndex = preserveIndex ? _activeHost.ListPanel.selectedIndex : 0;
+            bool sameSubmenu = preserveIndex && _activeSubmenu == submenu && _activeHost.ListPanel.isOpen;
+            string prevKey = sameSubmenu ? GetSelectedItemKey(_activeHost.ListPanel) : string.Empty;
+            int prevIndex = sameSubmenu ? _activeHost.ListPanel.selectedIndex : 0;
             _activeSubmenu = submenu;
             _nextAutoRefreshAt = Time.realtimeSinceStartup + 1.5f;
 
             ListPanel.Spec spec = BuildSpec(submenu);
+            string sig = BuildSpecSignature(submenu, spec);
+            if (sameSubmenu && string.Equals(sig, _lastRenderedSpecSig, StringComparison.Ordinal))
+            {
+                return;
+            }
+            _lastRenderedSpecSig = sig;
+
             int firstSelectable = 0;
             for (int i = 0; i < spec.items.Count; i++)
             {
@@ -395,15 +505,33 @@ namespace ObraDinnCoop.UI
                     break;
                 }
             }
-            if (preserveIndex && spec.items.Count > 0)
+            int chosenIndex = firstSelectable;
+            if (sameSubmenu && !string.IsNullOrEmpty(prevKey))
+            {
+                bool matched = false;
+                for (int i = 0; i < spec.items.Count; i++)
+                {
+                    ListPanel.Item it = spec.items[i];
+                    if (it != null && !it.grey && it.texts != null && it.texts.Length > 0
+                        && string.Equals(ExtractSelectionKey(it.texts[0]), prevKey, StringComparison.Ordinal))
+                    {
+                        chosenIndex = i;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched && spec.items.Count > 0)
+                {
+                    int clamped = Mathf.Clamp(prevIndex, 0, spec.items.Count - 1);
+                    chosenIndex = (spec.items[clamped] != null && !spec.items[clamped].grey) ? clamped : firstSelectable;
+                }
+            }
+            else if (preserveIndex && spec.items.Count > 0)
             {
                 int clamped = Mathf.Clamp(prevIndex, 0, spec.items.Count - 1);
-                spec.selectedIndex = (spec.items[clamped] != null && !spec.items[clamped].grey) ? clamped : firstSelectable;
+                chosenIndex = (spec.items[clamped] != null && !spec.items[clamped].grey) ? clamped : firstSelectable;
             }
-            else
-            {
-                spec.selectedIndex = firstSelectable;
-            }
+            spec.selectedIndex = chosenIndex;
             spec.outsideAlpha = 1.0f;
             spec.manualBackHandling = true;
             spec.onItemSelected = HandleItemSelected;
@@ -447,16 +575,17 @@ namespace ObraDinnCoop.UI
             string title = "CO-OP";
             if (SessionManager.IsConnected)
             {
-                int rtt = (int)Math.Round(SessionManager.RttMs);
-                title = "CO-OP  •  " + rtt + " MS";
+                // Quantize RTT to 5ms buckets so normal 1-2ms jitter never forces ListPanel redraws.
+                int rtt = ((int)Math.Round(SessionManager.RttMs / 5.0)) * 5;
+                title = "CO-OP - " + rtt + " MS";
             }
             else if (SteamService.IsHostingLobby)
             {
-                title = "CO-OP  •  HOSTING";
+                title = "CO-OP - HOSTING";
             }
             else if (SessionManager.State == SessionState.Hosting)
             {
-                title = "CO-OP  •  UDP HOST";
+                title = "CO-OP - UDP HOST";
             }
 
             ListPanel.Spec spec = new ListPanel.Spec(null, title, null);
@@ -480,7 +609,7 @@ namespace ObraDinnCoop.UI
                 string peerNick = string.IsNullOrEmpty(SessionManager.PeerNick) ? "Partner" : SessionManager.PeerNick;
                 string pScene = CoopOverlayUI.FormatSceneDisplay(RemotePlayerPuppet.CurrentScene);
                 string held = PlayerSync.GetHeldStateLabel(RemotePlayerPuppet.CurrentHeldState);
-                spec.items.Add(new ListPanel.Item(peerNick + "  •  " + pScene + " (" + held + ")", null, false, true));
+                spec.items.Add(new ListPanel.Item(peerNick + " - " + pScene + " (" + held + ")", null, false, true));
 
                 if (BookSync.PartnerBookOpen && !string.Equals(GetActiveSceneName(), "Title", StringComparison.Ordinal))
                 {
@@ -738,15 +867,16 @@ namespace ObraDinnCoop.UI
         private static ListPanel.Spec BuildControlsSpec()
         {
             ListPanel.Spec spec = new ListPanel.Spec(null, "CO-OP CONTROLS", null);
-            spec.items.Add(new ListPanel.Item("Follow Partner Book : R3 / F", null, false, true));
-            spec.items.Add(new ListPanel.Item("Ping Clue : L3 / G", null, false, true));
-            spec.items.Add(new ListPanel.Item("Quick Chat (Keys) : T", null, false, true));
-            spec.items.Add(new ListPanel.Item("Toggle Corner HUD : F9", null, false, true));
-            spec.items.Add(new ListPanel.Item("Co-op Menu : Title / Pause", null, false, true));
-            AddAction(spec, "Back", delegate
+            spec.alignments = new TextAnchor[] { TextAnchor.MiddleLeft, TextAnchor.MiddleRight };
+            spec.items.Add(new ListPanel.Item(new string[] { "Follow Book / Ping", "R3 / F" }, null, false, true));
+            spec.items.Add(new ListPanel.Item(new string[] { "Ping Clue / Portrait", "L3 / G" }, null, false, true));
+            spec.items.Add(new ListPanel.Item(new string[] { "Quick Chat", "T" }, null, false, true));
+            spec.items.Add(new ListPanel.Item(new string[] { "Toggle Corner HUD", "F9" }, null, false, true));
+            spec.items.Add(new ListPanel.Item(new string[] { "Co-op Menu", "Title / Pause" }, null, false, true));
+            spec.items.Add(new ListPanel.Item(new string[] { "Back", string.Empty }, (Action)delegate
             {
                 OpenSubmenu(Submenu.Root, false);
-            });
+            }, false, false));
             return spec;
         }
 
@@ -1162,30 +1292,8 @@ namespace ObraDinnCoop.UI
                 nav.selectOnDown = i < buttons.Count - 1 ? buttons[i + 1] : buttons[0];
                 buttons[i].navigation = nav;
             }
-            // Register our cloned button with PageTemplate so focus/hover helpers recognize it cleanly.
-            if (added != null && pt.selectableInfos != null)
-            {
-                bool alreadyIn = false;
-                for (int i = 0; i < pt.selectableInfos.Count; i++)
-                {
-                    if (pt.selectableInfos[i].selectable == added)
-                    {
-                        alreadyIn = true;
-                        break;
-                    }
-                }
-                if (!alreadyIn)
-                {
-                    PageItem dummy = added.GetComponent<PageItem>();
-                    if (dummy != null)
-                    {
-                        PageTemplate.SelectableInfo info = new PageTemplate.SelectableInfo();
-                        info.selectable = added;
-                        info.pageItem = dummy;
-                        pt.selectableInfos.Add(info);
-                    }
-                }
-            }
+            // Note: Do NOT add our cloned button to pt.selectableInfos because its cloned PageItem
+            // was intentionally stripped/destroyed; OpenMenu/CloseMenu manage CoopButton.interactable directly.
         }
 
         private static void RebuildPauseNavigation(PageTemplate pt, PageItem quitItem, PageItem doneItem, Button coopBtn)

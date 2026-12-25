@@ -63,6 +63,11 @@ namespace ObraDinnCoop.Sync
         private static PropertyInfo _piReInputControllers;
         private static MethodInfo _miGetLastActiveController;
         private static PropertyInfo _piControllerType;
+        private static PropertyInfo _piControllersJoysticks;
+        private static PropertyInfo _piControllerButtons;
+        private static PropertyInfo _piButtonJustPressed;
+        private static PropertyInfo _piButtonElementIdentifier;
+        private static PropertyInfo _piElementIdentifierName;
 
         private static void ResolveRewiredReflection()
         {
@@ -82,16 +87,105 @@ namespace ObraDinnCoop.Sync
                 _piReInputControllers = reInputType.GetProperty("controllers", BindingFlags.Public | BindingFlags.Static);
                 if (_piReInputControllers != null && _piReInputControllers.PropertyType != null)
                 {
-                    _miGetLastActiveController = _piReInputControllers.PropertyType.GetMethod("GetLastActiveController", Type.EmptyTypes);
+                    Type ctrlHelperType = _piReInputControllers.PropertyType;
+                    _miGetLastActiveController = ctrlHelperType.GetMethod("GetLastActiveController", Type.EmptyTypes);
                     if (_miGetLastActiveController != null && _miGetLastActiveController.ReturnType != null)
                     {
                         _piControllerType = _miGetLastActiveController.ReturnType.GetProperty("type", BindingFlags.Public | BindingFlags.Instance);
+                    }
+                    _piControllersJoysticks = ctrlHelperType.GetProperty("Joysticks", BindingFlags.Public | BindingFlags.Instance);
+                }
+                Type controllerType = Type.GetType("Rewired.Controller, Rewired_Core");
+                if (controllerType != null)
+                {
+                    _piControllerButtons = controllerType.GetProperty("Buttons", BindingFlags.Public | BindingFlags.Instance);
+                }
+                Type btnType = Type.GetType("Rewired.Controller+Button, Rewired_Core");
+                if (btnType != null)
+                {
+                    _piButtonJustPressed = btnType.GetProperty("justPressed", BindingFlags.Public | BindingFlags.Instance);
+                    _piButtonElementIdentifier = btnType.GetProperty("elementIdentifier", BindingFlags.Public | BindingFlags.Instance);
+                }
+                Type elemIdType = Type.GetType("Rewired.ControllerElementIdentifier, Rewired_Core");
+                if (elemIdType != null)
+                {
+                    _piElementIdentifierName = elemIdType.GetProperty("name", BindingFlags.Public | BindingFlags.Instance);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static bool CheckRewiredStickClick(bool rightStick, out bool hadRewiredJoystick)
+        {
+            hadRewiredJoystick = false;
+            try
+            {
+                ResolveRewiredReflection();
+                if (_piReInputIsReady == null || _piReInputControllers == null || _piControllersJoysticks == null
+                    || _piControllerButtons == null || _piButtonJustPressed == null || _piButtonElementIdentifier == null
+                    || _piElementIdentifierName == null)
+                {
+                    return false;
+                }
+                object readyObj = _piReInputIsReady.GetValue(null, null);
+                if (!(readyObj is bool) || !(bool)readyObj)
+                {
+                    return false;
+                }
+                object ctrls = _piReInputControllers.GetValue(null, null);
+                if (ctrls == null)
+                {
+                    return false;
+                }
+                System.Collections.IList joys = _piControllersJoysticks.GetValue(ctrls, null) as System.Collections.IList;
+                if (joys == null || joys.Count == 0)
+                {
+                    return false;
+                }
+                hadRewiredJoystick = true;
+                for (int i = 0; i < joys.Count; i++)
+                {
+                    object joy = joys[i];
+                    if (joy == null) continue;
+                    System.Collections.IList buttons = _piControllerButtons.GetValue(joy, null) as System.Collections.IList;
+                    if (buttons == null) continue;
+                    for (int b = 0; b < buttons.Count; b++)
+                    {
+                        object btn = buttons[b];
+                        if (btn == null) continue;
+                        object jp = _piButtonJustPressed.GetValue(btn, null);
+                        if (!(jp is bool) || !(bool)jp) continue;
+                        object elem = _piButtonElementIdentifier.GetValue(btn, null);
+                        if (elem == null) continue;
+                        string name = _piElementIdentifierName.GetValue(elem, null) as string;
+                        if (string.IsNullOrEmpty(name)) continue;
+                        if (rightStick)
+                        {
+                            if (name.IndexOf("Right Stick", StringComparison.OrdinalIgnoreCase) >= 0
+                                || string.Equals(name, "R3", StringComparison.OrdinalIgnoreCase))
+                            {
+                                _lastJoystickInputRealTime = Time.realtimeSinceStartup;
+                                return true;
+                            }
+                        }
+                        else
+                        {
+                            if (name.IndexOf("Left Stick", StringComparison.OrdinalIgnoreCase) >= 0
+                                || string.Equals(name, "L3", StringComparison.OrdinalIgnoreCase))
+                            {
+                                _lastJoystickInputRealTime = Time.realtimeSinceStartup;
+                                return true;
+                            }
+                        }
                     }
                 }
             }
             catch
             {
             }
+            return false;
         }
 
         public static bool IsUsingController()
@@ -142,9 +236,11 @@ namespace ObraDinnCoop.Sync
             {
                 return false;
             }
-            bool joy = Input.GetKeyDown(KeyCode.JoystickButton9);
-            if (joy)
+            bool hadRewiredJoy;
+            bool joy = CheckRewiredStickClick(true, out hadRewiredJoy);
+            if (!joy && !hadRewiredJoy && Input.GetKeyDown(KeyCode.JoystickButton9))
             {
+                joy = true;
                 _lastJoystickInputRealTime = Time.realtimeSinceStartup;
             }
             return joy || Input.GetKeyDown(KeyCode.F) || ConsumeSyntheticKeyDown(KeyCode.F);
@@ -156,9 +252,11 @@ namespace ObraDinnCoop.Sync
             {
                 return false;
             }
-            bool joy = Input.GetKeyDown(KeyCode.JoystickButton8);
-            if (joy)
+            bool hadRewiredJoy;
+            bool joy = CheckRewiredStickClick(false, out hadRewiredJoy);
+            if (!joy && !hadRewiredJoy && Input.GetKeyDown(KeyCode.JoystickButton8))
             {
+                joy = true;
                 _lastJoystickInputRealTime = Time.realtimeSinceStartup;
             }
             return joy || Input.GetKeyDown(KeyCode.G) || ConsumeSyntheticKeyDown(KeyCode.G);

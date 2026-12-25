@@ -138,7 +138,8 @@ namespace ObraDinnCoop.Sync
             }
 
             // Local clue ping: G key on keyboard, or L3 stick click on controller (R3 is reserved for Follow Partner's Book).
-            if (FocusAndInput.ConsumePingPressed() && !CoopOverlayUI.IsCapturingInput && IsGameplayActive())
+            // Check IsGameplayActive() BEFORE ConsumePingPressed() so BookSync receives G/L3 while the Logbook is open.
+            if (!CoopOverlayUI.IsCapturingInput && !CoopNativeMenu.IsOpen && IsGameplayActive() && FocusAndInput.ConsumePingPressed())
             {
                 TriggerLocalCluePing(false, Vector3.zero, null, null);
             }
@@ -445,8 +446,48 @@ namespace ObraDinnCoop.Sync
                 ? ("Pinged: " + safeLabel)
                 : (safeSender + " pinged: " + safeLabel);
             EmitToast(toastMsg);
+            PlayPingChime(ping);
 
             return ping;
+        }
+
+        private static AudioClip _cachedPingClip;
+        private static bool _triedPingClip;
+
+        private static void PlayPingChime(ActiveCluePing ping)
+        {
+            if (ping == null || ping.MarkerRoot == null || !ping.MarkerRoot.activeSelf)
+            {
+                return;
+            }
+            try
+            {
+                if (_cachedPingClip == null && !_triedPingClip)
+                {
+                    AudioKit[] kits = Resources.FindObjectsOfTypeAll<AudioKit>();
+                    if (kits != null)
+                    {
+                        for (int i = 0; i < kits.Length && _cachedPingClip == null; i++)
+                        {
+                            if (kits[i] == null) continue;
+                            _cachedPingClip = kits[i].GetNextAudioClip("tap")
+                                ?? kits[i].GetNextAudioClip("selchange")
+                                ?? kits[i].GetNextAudioClip("popup-open");
+                        }
+                    }
+                    if (_cachedPingClip != null)
+                    {
+                        _triedPingClip = true;
+                    }
+                }
+                if (_cachedPingClip != null)
+                {
+                    AudioOneShot.Play3D(ping.MarkerRoot, _cachedPingClip, false, 2f, 28f);
+                }
+            }
+            catch
+            {
+            }
         }
 
         private static void CreatePingMarker(ActiveCluePing ping)

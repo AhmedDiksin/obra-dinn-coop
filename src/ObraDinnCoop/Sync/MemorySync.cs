@@ -426,6 +426,51 @@ namespace ObraDinnCoop.Sync
             return SessionManager.IsConnected && !IsSyncBlockedByMutant();
         }
 
+        public static string GetActiveBarrierBannerText()
+        {
+            if (!IsSyncActive())
+            {
+                return string.Empty;
+            }
+            string activeScene = GetActiveSceneName();
+            if (string.IsNullOrEmpty(activeScene) || !activeScene.StartsWith("d0", StringComparison.Ordinal))
+            {
+                return string.Empty;
+            }
+            float now = Time.realtimeSinceStartup;
+            string peer = GetPartnerName();
+
+            if (_exitLocalReady && !_exitPartnerReady && string.Equals(_exitMomentId, activeScene, StringComparison.Ordinal))
+            {
+                float elapsed = now - _exitWaitStart;
+                if (elapsed >= WaitToastGraceSeconds)
+                {
+                    int rem = Mathf.Max(1, Mathf.CeilToInt(ExitBarrierTimeoutSeconds - elapsed));
+                    return "Waiting for " + peer + " at exit door (" + rem + "s)...";
+                }
+            }
+            if (!_exitLocalReady && string.Equals(_exitRemoteReadyMomentId, activeScene, StringComparison.Ordinal)
+                && (now - _exitRemoteReadyAt) < StaleReadyWindowSeconds)
+            {
+                return peer + " is waiting at the exit door";
+            }
+            if (_preRevealLocalReady && !_preRevealPartnerReady && string.Equals(_preRevealMomentId, activeScene, StringComparison.Ordinal))
+            {
+                if ((now - _preRevealWaitStart) >= WaitToastGraceSeconds)
+                {
+                    return "Waiting for " + peer + " to reach Logbook reveal...";
+                }
+            }
+            if (!_preRevealLocalReady && string.Equals(_preRevealRemoteReadyMomentId, activeScene, StringComparison.Ordinal)
+                && (now - _preRevealRemoteReadyAt) < StaleReadyWindowSeconds)
+            {
+                return BookSync.IsBookOpen()
+                    ? (peer + " reached Logbook reveal - close Book to watch together")
+                    : (peer + " reached Logbook reveal - catching up...");
+            }
+            return string.Empty;
+        }
+
         private static string GetPartnerName()
         {
             string nick = SessionManager.PeerNick;
@@ -1728,16 +1773,8 @@ namespace ObraDinnCoop.Sync
                     }
                     else if (string.Equals(activeScene, momentId, StringComparison.Ordinal) && !_preRevealLocalReady && !_preRevealPartnerNoticeShown)
                     {
+                        // Persistent bottom-center banner (GetActiveBarrierBannerText) displays partner wait status without duplicate toast spam.
                         _preRevealPartnerNoticeShown = true;
-                        bool inMenu = BookSync.IsBookOpen() || string.Equals(activeScene, "Pause", StringComparison.Ordinal);
-                        if (inMenu)
-                        {
-                            EmitToast(peer + " reached the Logbook reveal — close Logbook/menu to watch together!");
-                        }
-                        else
-                        {
-                            EmitToast(peer + " reached the Logbook reveal — catching up...");
-                        }
                     }
                     break;
 
@@ -1750,13 +1787,13 @@ namespace ObraDinnCoop.Sync
                         _exitPartnerReady = true;
                         if (wasWaiting)
                         {
-                            EmitToast("Both at exit door — returning to Ship...");
+                            EmitToast("Both at exit door - returning to Ship...");
                         }
                     }
                     else if (string.Equals(activeScene, momentId, StringComparison.Ordinal) && !_exitLocalReady && !_exitPartnerNoticeShown)
                     {
+                        // Persistent bottom-center banner shows "<Partner> is waiting at the exit door" cleanly.
                         _exitPartnerNoticeShown = true;
-                        EmitToast(peer + " is waiting at the exit door.");
                     }
                     break;
 
@@ -1860,8 +1897,8 @@ namespace ObraDinnCoop.Sync
 
             if (!_preRevealToastShown && (now - _preRevealWaitStart) >= WaitToastGraceSeconds)
             {
+                // Shown via persistent bottom-center banner (GetActiveBarrierBannerText).
                 _preRevealToastShown = true;
-                EmitToast("Waiting for " + GetPartnerName() + " to reach Logbook reveal...");
             }
             return true;
         }
@@ -2574,8 +2611,8 @@ namespace ObraDinnCoop.Sync
 
                 if (!_exitToastShown && (now - _exitWaitStart) >= WaitToastGraceSeconds)
                 {
+                    // Shown via persistent bottom-center countdown banner (GetActiveBarrierBannerText).
                     _exitToastShown = true;
-                    EmitToast("Waiting for " + GetPartnerName() + " at the exit door... (auto-exits in 30s)");
                 }
                 __result = 0f;
             }

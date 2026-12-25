@@ -5,8 +5,11 @@ using System.Reflection;
 using HarmonyLib;
 using ObraDinnCoop.Bridge;
 using ObraDinnCoop.Net;
+using ObraDinnCoop.UI;
 using UnityEngine;
+using UnityEngine.EventSystems;
 using UnityEngine.SceneManagement;
+using UnityEngine.UI;
 
 namespace ObraDinnCoop.Sync
 {
@@ -19,8 +22,56 @@ namespace ObraDinnCoop.Sync
         private const byte RevealKindChart = 3;
         private const float RevealBarrierTimeoutSeconds = 45.0f;
         private const float PartnerFateToastDebounceSeconds = 2.5f;
+        private const float FocusPollIntervalSeconds = 0.10f;
+
+        // In-Logbook partner focus & portrait ping kinds (strictly spoiler-safe separation:
+        // Face targets never map to true Manifest names; Manifest rows never map to true Faces).
+        public const byte FocusKindNone = 0;
+        public const byte FocusKindFace = 1;
+        public const byte FocusKindManifestName = 2;
+        public const byte FocusKindMoment = 3;
+        public const byte FocusKindChapter = 4;
+        public const byte FocusKindPage = 5;
+        public const byte FolioSourceNone = 255;
+        public const float BookPingLifetimeSeconds = 8.0f;
+
+        public sealed class BookFocusState
+        {
+            public byte Kind;
+            public string TargetId = string.Empty;
+            public string PageId = string.Empty;
+            public byte FolioSource = FolioSourceNone;
+            public string FolioContextId = string.Empty;
+            public bool IsEditing;
+            public float UpdatedRealTime;
+        }
+
+        public sealed class ActiveBookPing
+        {
+            public uint PingId;
+            public byte Kind;
+            public string TargetId = string.Empty;
+            public string PageId = string.Empty;
+            public byte FolioSource = FolioSourceNone;
+            public string FolioContextId = string.Empty;
+            public string Label = string.Empty;
+            public string SenderNick = string.Empty;
+            public bool IsLocal;
+            public float CreatedRealTime;
+        }
 
         private static bool _initialized;
+
+        // Live partner focus & in-Logbook portrait/entry ping state.
+        private static BookFocusState _localFocus = new BookFocusState();
+        private static BookFocusState _lastSentFocus = new BookFocusState();
+        private static bool _forceResendFocus;
+        private static float _nextFocusPollTime;
+        private static BookFocusState _partnerFocus = new BookFocusState();
+        private static ActiveBookPing _activeBookPing;
+        private static uint _nextBookPingSeq = 1;
+        private static AudioClip _cachedBookPingClip;
+        private static bool _triedBookPingClip;
 
         // Logbook page-follow state: independent browsing by default with on-command Follow
         // (R3 on controller / F on keyboard) plus optional auto-follow toggle in Co-op menu.
@@ -41,6 +92,16 @@ namespace ObraDinnCoop.Sync
         private static bool _pendingGoToFromCommand;
         private static bool _pendingGoToShowToast;
         private static string _pendingGoToLabel = string.Empty;
+        private static byte _pendingGoToFolioSource = FolioSourceNone;
+        private static string _pendingGoToFolioContextId = string.Empty;
+        private static byte _pendingGoToFocusKind = FocusKindNone;
+        private static string _pendingGoToFocusTargetId = string.Empty;
+
+        // Post-navigation centering onto a specific folio pin or manifest row once roll anim completes.
+        private static byte _pendingCenterKind = FocusKindNone;
+        private static string _pendingCenterTargetId = string.Empty;
+        private static string _pendingCenterPageId = string.Empty;
+        private static float _pendingCenterDeadline;
 
         public static bool FollowPartnerPage { get { return _followPartnerPage; } }
         public static bool PartnerBookOpen { get { return _partnerBookOpen && !string.IsNullOrEmpty(_partnerPageId); } }
@@ -49,6 +110,28 @@ namespace ObraDinnCoop.Sync
         public static string PartnerPageLabel { get { return _partnerPageLabel; } }
         public static float PartnerPageChangedAt { get { return _partnerPageChangedAt; } }
         public static float PartnerBookOpenedAt { get { return _partnerBookOpenedAt; } }
+        public static BookFocusState PartnerFocus { get { return _partnerFocus; } }
+        public static BookFocusState LocalFocus { get { return _localFocus; } }
+
+        public static ActiveBookPing GetActiveBookPingForDisplay()
+        {
+            if (_activeBookPing == null)
+            {
+                return null;
+            }
+            if ((Time.realtimeSinceStartup - _activeBookPing.CreatedRealTime) >= BookPingLifetimeSeconds)
+            {
+                _activeBookPing = null;
+                return null;
+            }
+            return _activeBookPing;
+        }
+
+        public static bool HasActiveRemoteBookPing()
+        {
+            ActiveBookPing p = GetActiveBookPingForDisplay();
+            return p != null && !p.IsLocal;
+        }
 
         public static void SetFollowPartnerPage(bool follow)
         {
@@ -104,7 +187,11 @@ namespace ObraDinnCoop.Sync
 
         public static bool CanFollowPartnerBookNow()
         {
-            if (!IsSyncActive() || !PartnerBookOpen || _inRevealNewPages || _revealBarrierActive)
+            if (!IsSyncActive() || _inRevealNewPages || _revealBarrierActive)
+            {
+                return false;
+            }
+            if (!PartnerBookOpen && !HasActiveRemoteBookPing())
             {
                 return false;
             }
@@ -113,12 +200,55 @@ namespace ObraDinnCoop.Sync
             {
                 return false;
             }
+            if (HasActiveRemoteBookPing())
+            {
+                return true;
+            }
             return !string.IsNullOrEmpty(GetPartnerFollowTargetPageId());
+        }
+
+        public static bool JumpToActiveBookPing(bool fromPauseMenu)
+        {
+            if (!IsSyncActive())
+            {
+                return false;
+            }
+            if (_inRevealNewPages || _revealBarrierActive)
+            {
+                EmitToast("Wait for Logbook reveal to finish.");
+                return false;
+            }
+            ActiveBookPing ping = GetActiveBookPingForDisplay();
+            if (ping == null)
+            {
+                return false;
+            }
+            string pageId = !string.IsNullOrEmpty(ping.PageId) ? ping.PageId : GetPartnerFollowTargetPageId();
+            if (ping.Kind == FocusKindFace && (string.IsNullOrEmpty(pageId) || pageId == "ChooseFace"))
+            {
+                pageId = "folio-sketch";
+            }
+            if (string.IsNullOrEmpty(pageId))
+            {
+                return false;
+            }
+            string label = !string.IsNullOrEmpty(ping.Label) ? ping.Label : "Logbook";
+            return NavigateBookToTarget(
+                fromPauseMenu,
+                pageId,
+                label,
+                ping.FolioSource,
+                ping.FolioContextId,
+                ping.Kind,
+                ping.TargetId,
+                true,
+                true);
         }
 
         /// <summary>
         /// Opens the local Logbook if closed and flips to the partner's current page on command.
-        /// Safely ignores unrevealed pages (without spoilers) and retries across boot/turn animations.
+        /// Supports both turnable pages and rollable folios (Ship Sketch, Roster, Deck Plan, Chart)
+        /// without ever revealing or spoiling unrevealed pages.
         /// </summary>
         public static bool FollowPartnerBookNow(bool fromPauseMenu)
         {
@@ -131,13 +261,61 @@ namespace ObraDinnCoop.Sync
                 EmitToast("Wait for Logbook reveal to finish.");
                 return false;
             }
-            string targetId = GetPartnerFollowTargetPageId();
+
+            string targetId = _partnerPageId;
+            byte folioSource = FolioSourceNone;
+            string folioCtx = string.Empty;
+            byte focusKind = FocusKindNone;
+            string focusTarget = string.Empty;
+
+            if (IsSupportedRollablePageId(targetId))
+            {
+                if (_partnerFocus != null && string.Equals(_partnerFocus.PageId, targetId, StringComparison.Ordinal))
+                {
+                    folioSource = _partnerFocus.FolioSource;
+                    folioCtx = _partnerFocus.FolioContextId ?? string.Empty;
+                    focusKind = _partnerFocus.Kind;
+                    focusTarget = _partnerFocus.TargetId ?? string.Empty;
+                }
+            }
+            else
+            {
+                targetId = GetPartnerFollowTargetPageId();
+                if (_partnerFocus != null && string.Equals(_partnerFocus.PageId, targetId, StringComparison.Ordinal))
+                {
+                    focusKind = _partnerFocus.Kind;
+                    focusTarget = _partnerFocus.TargetId ?? string.Empty;
+                }
+            }
+
             if (string.IsNullOrEmpty(targetId))
             {
                 return false;
             }
             string label = string.IsNullOrEmpty(_partnerPageLabel) ? "Logbook" : _partnerPageLabel;
+            return NavigateBookToTarget(
+                fromPauseMenu,
+                targetId,
+                label,
+                folioSource,
+                folioCtx,
+                focusKind,
+                focusTarget,
+                true,
+                false);
+        }
 
+        private static bool NavigateBookToTarget(
+            bool fromPauseMenu,
+            string targetId,
+            string label,
+            byte folioSource,
+            string folioContextId,
+            byte focusKind,
+            string focusTargetId,
+            bool showToast,
+            bool recenterIfSamePage)
+        {
             if (fromPauseMenu && Game.instance != null && string.Equals(GetActiveSceneName(), "Pause", StringComparison.Ordinal))
             {
                 try
@@ -183,20 +361,21 @@ namespace ObraDinnCoop.Sync
                 }
                 catch (Exception ex)
                 {
-                    Plugin.LogWarning("FollowPartnerBookNow ShowBook error: " + ex.Message);
+                    Plugin.LogWarning("NavigateBookToTarget ShowBook error: " + ex.Message);
                     return false;
                 }
-                QueueGoToPage(targetId, label, true, true);
+                QueueGoToPage(targetId, label, true, showToast, folioSource, folioContextId, focusKind, focusTargetId);
                 return true;
             }
 
-            if (IsLocalOnPartnerPage())
+            string curPage = GetCurrentLocalPageId();
+            if (!recenterIfSamePage && string.Equals(curPage, targetId, StringComparison.Ordinal) && !IsSupportedRollablePageId(targetId))
             {
                 EmitToast("Already on partner's page (" + label + ").");
                 return true;
             }
 
-            QueueGoToPage(targetId, label, true, true);
+            QueueGoToPage(targetId, label, true, showToast, folioSource, folioContextId, focusKind, focusTargetId);
             TryFlushPendingGoTo();
             return true;
         }
@@ -233,6 +412,12 @@ namespace ObraDinnCoop.Sync
         private static FieldInfo _fiPageSpec;
         private static FieldInfo _fiBookSpec;
         private static FieldInfo _fiBookmark;
+        private static FieldInfo _fiFateEditor;
+        private static FieldInfo _fiFaceChooser;
+        private static FieldInfo _fiPopupStack;
+        private static FieldInfo _fiFateEditorFaceData;
+        private static FieldInfo _fiFaceChooserNameId;
+        private static FieldInfo _fiFolioRemaps;
         private static MethodInfo _miCloseAllPopupsInstantly;
         private static MethodInfo _miCloseTopPopupInstantly;
         private static MethodInfo _miAtomQueueClear;
@@ -277,6 +462,7 @@ namespace ObraDinnCoop.Sync
         {
             TickRevealBarrier();
             TickBookPageSync();
+            TickBookFocusAndPing();
             if (ApplyGuard.IsActive)
             {
                 return;
@@ -337,10 +523,12 @@ namespace ObraDinnCoop.Sync
             _completedRevealMoments.Clear();
             _deferredRemoteReveals.Clear();
             ClearPartnerPageState();
+            ClearBookFocusAndPingState();
             _lastSentPageId = string.Empty;
             _lastNavPageId = string.Empty;
             _followPartnerPage = false;
             ClearPendingGoTo();
+            BookFocusOverlay.Shutdown();
             SessionManager.OnMessageReceived -= HandleMessage;
             SessionManager.OnSnapshotApplied -= HandleSnapshotApplied;
             SessionManager.OnPeerConnected -= HandlePeerConnected;
@@ -353,6 +541,8 @@ namespace ObraDinnCoop.Sync
             // Force immediate resend so partner learns if we already have the book open.
             _lastSentPageId = "__FORCE_RESEND__";
             _nextPagePollTime = 0f;
+            _forceResendFocus = true;
+            _nextFocusPollTime = 0f;
         }
 
         private static void HandlePeerDisconnected()
@@ -360,10 +550,30 @@ namespace ObraDinnCoop.Sync
             _completedRevealMoments.Clear();
             _guestSpeculativeLocks.Clear();
             ClearPartnerPageState();
+            ClearBookFocusAndPingState();
             _lastSentPageId = string.Empty;
             _lastNavPageId = string.Empty;
             ClearPendingGoTo();
             ResetRevealBarrier(true);
+        }
+
+        private static void ClearBookFocusAndPingState()
+        {
+            _localFocus = new BookFocusState();
+            _lastSentFocus = new BookFocusState();
+            _partnerFocus = new BookFocusState();
+            _activeBookPing = null;
+            _forceResendFocus = false;
+            _nextFocusPollTime = 0f;
+            ClearPendingCenter();
+        }
+
+        private static void ClearPendingCenter()
+        {
+            _pendingCenterKind = FocusKindNone;
+            _pendingCenterTargetId = string.Empty;
+            _pendingCenterPageId = string.Empty;
+            _pendingCenterDeadline = 0f;
         }
 
         private static void ClearPartnerPageState()
@@ -374,6 +584,7 @@ namespace ObraDinnCoop.Sync
             _partnerPageLabel = string.Empty;
             _partnerPageChangedAt = -100f;
             _partnerBookOpenedAt = -100f;
+            _partnerFocus = new BookFocusState();
         }
 
         private static void ClearPendingGoTo()
@@ -383,9 +594,26 @@ namespace ObraDinnCoop.Sync
             _pendingGoToFromCommand = false;
             _pendingGoToShowToast = false;
             _pendingGoToLabel = string.Empty;
+            _pendingGoToFolioSource = FolioSourceNone;
+            _pendingGoToFolioContextId = string.Empty;
+            _pendingGoToFocusKind = FocusKindNone;
+            _pendingGoToFocusTargetId = string.Empty;
         }
 
         private static void QueueGoToPage(string pageId, string label, bool fromCommand, bool showToast)
+        {
+            QueueGoToPage(pageId, label, fromCommand, showToast, FolioSourceNone, null, FocusKindNone, null);
+        }
+
+        private static void QueueGoToPage(
+            string pageId,
+            string label,
+            bool fromCommand,
+            bool showToast,
+            byte folioSource,
+            string folioContextId,
+            byte focusKind,
+            string focusTargetId)
         {
             if (string.IsNullOrEmpty(pageId))
             {
@@ -395,7 +623,19 @@ namespace ObraDinnCoop.Sync
             _pendingGoToLabel = label ?? string.Empty;
             _pendingGoToFromCommand = fromCommand;
             _pendingGoToShowToast = showToast;
+            _pendingGoToFolioSource = folioSource;
+            _pendingGoToFolioContextId = folioContextId ?? string.Empty;
+            _pendingGoToFocusKind = focusKind;
+            _pendingGoToFocusTargetId = focusTargetId ?? string.Empty;
             _pendingGoToDeadline = Time.realtimeSinceStartup + 5.0f;
+        }
+
+        private static bool IsSupportedRollablePageId(string pageId)
+        {
+            return pageId == "folio-sketch"
+                || pageId == "scrollable-manifest"
+                || pageId == "folio-deck"
+                || pageId == "folio-chart";
         }
 
         private static bool IsNavigableBookPage(BookSpec.PageSpec ps)
@@ -635,6 +875,7 @@ namespace ObraDinnCoop.Sync
                     return;
                 }
                 BookSpec spec = _fiBookSpec.GetValue(active) as BookSpec;
+                BookContent content = _fiBookContent != null ? (_fiBookContent.GetValue(active) as BookContent) : null;
                 if (spec == null)
                 {
                     return;
@@ -642,16 +883,24 @@ namespace ObraDinnCoop.Sync
                 string targetId = _pendingGoToPageId;
                 string label = _pendingGoToLabel;
                 bool showToast = _pendingGoToShowToast;
+                byte reqFolioSrc = _pendingGoToFolioSource;
+                string reqFolioCtx = _pendingGoToFolioContextId;
+                byte reqFocusKind = _pendingGoToFocusKind;
+                string reqFocusTarget = _pendingGoToFocusTargetId;
+
                 BookSpec.PageSpec ps = spec.FindPage(targetId);
-                if (ps == null || !IsNavigableBookPage(ps))
+                bool isSupportedRollable = ps != null && IsSupportedRollablePageId(ps.id);
+
+                if (ps == null || (!IsNavigableBookPage(ps) && !isSupportedRollable))
                 {
                     // Fallback to partner's last navigable page if target wasn't directly navigable.
                     if (!string.IsNullOrEmpty(_partnerNavPageId) && !string.Equals(_partnerNavPageId, targetId, StringComparison.Ordinal))
                     {
                         ps = spec.FindPage(_partnerNavPageId);
+                        isSupportedRollable = ps != null && IsSupportedRollablePageId(ps.id);
                     }
                 }
-                if (ps == null || !IsNavigableBookPage(ps))
+                if (ps == null || (!IsNavigableBookPage(ps) && !isSupportedRollable))
                 {
                     ClearPendingGoTo();
                     return;
@@ -660,17 +909,78 @@ namespace ObraDinnCoop.Sync
                 // Never jump into or spoil an unrevealed death/disappearance page.
                 if ((ps.isDeath || ps.isDisappearance) && !ps.revealed)
                 {
-                    ClearPendingGoTo();
-                    if (showToast)
+                    if (reqFocusKind == FocusKindFace && !string.IsNullOrEmpty(reqFocusTarget))
                     {
-                        EmitToast("Partner is on an unrevealed page.");
+                        // Safe fallback: show the face in GlobalSketch (spoiler-free, blurred if clues unseen).
+                        ps = spec.FindPage("folio-sketch");
+                        isSupportedRollable = ps != null;
+                        reqFolioSrc = (byte)BookSpec.FolioSource.GlobalSketch;
+                        reqFolioCtx = reqFocusTarget;
                     }
-                    return;
+                    else
+                    {
+                        ClearPendingGoTo();
+                        if (showToast)
+                        {
+                            EmitToast("Partner is on an unrevealed page.");
+                        }
+                        return;
+                    }
+                }
+
+                // Configure required folioRemap safely before opening a rollable folio page.
+                if (isSupportedRollable && content != null)
+                {
+                    if (ps.id == "folio-sketch")
+                    {
+                        BookSpec.FolioSource src = BookSpec.FolioSource.GlobalSketch;
+                        string ctx = ResolveSpoilerSafeFaceId(reqFocusKind, reqFocusTarget);
+                        if (reqFolioSrc == (byte)BookSpec.FolioSource.DeathSketch && !string.IsNullOrEmpty(reqFolioCtx))
+                        {
+                            BookSpec.PageSpec deathPs = spec.FindPage(reqFolioCtx);
+                            if (deathPs != null && deathPs.revealed)
+                            {
+                                src = BookSpec.FolioSource.DeathSketch;
+                                ctx = reqFolioCtx;
+                            }
+                        }
+                        if (string.IsNullOrEmpty(ctx))
+                        {
+                            ctx = reqFolioCtx ?? string.Empty;
+                        }
+                        content.SetFolioRemap("folio-sketch", new BookContent.FolioAddress(src, ctx));
+                    }
+                    else if (ps.id == "folio-deck")
+                    {
+                        BookSpec.FolioSource src = BookSpec.FolioSource.GlobalDeck;
+                        string ctx = string.Empty;
+                        if (reqFolioSrc == (byte)BookSpec.FolioSource.DeathDeck && !string.IsNullOrEmpty(reqFolioCtx)
+                            && SaveData.it != null && SaveData.it.momentRo[reqFolioCtx] != null && SaveData.it.momentRo[reqFolioCtx].visited)
+                        {
+                            src = BookSpec.FolioSource.DeathDeck;
+                            ctx = reqFolioCtx;
+                        }
+                        content.SetFolioRemap("folio-deck", new BookContent.FolioAddress(src, ctx));
+                    }
+                    else if (ps.id == "folio-chart")
+                    {
+                        BookSpec.FolioSource src = BookSpec.FolioSource.GlobalChart;
+                        string ctx = string.Empty;
+                        if (reqFolioSrc == (byte)BookSpec.FolioSource.ChapterChart && !string.IsNullOrEmpty(reqFolioCtx)
+                            && IsChapterRevealed(reqFolioCtx))
+                        {
+                            src = BookSpec.FolioSource.ChapterChart;
+                            ctx = reqFolioCtx;
+                        }
+                        content.SetFolioRemap("folio-chart", new BookContent.FolioAddress(src, ctx));
+                    }
                 }
 
                 ClearPendingGoTo();
                 BookSpec.PageSpec cur = _fiPageSpec != null ? (_fiPageSpec.GetValue(active) as BookSpec.PageSpec) : null;
-                if (cur != ps)
+                bool wantCenter = reqFocusKind != FocusKindNone && reqFocusKind != FocusKindPage && !string.IsNullOrEmpty(reqFocusTarget);
+
+                if (cur != ps || isSupportedRollable)
                 {
                     // Pre-update _lastSentPageId so mutual auto-follow does not echo back.
                     _lastSentPageId = ps.id;
@@ -679,22 +989,846 @@ namespace ObraDinnCoop.Sync
                         _lastNavPageId = ps.id;
                     }
                     active.GoToPage(ps, 0.25f, false, null);
+                    if (wantCenter)
+                    {
+                        QueuePendingCenter(reqFocusKind, reqFocusTarget, ps.id);
+                    }
                     if (showToast)
                     {
                         string displayLabel = !string.IsNullOrEmpty(label) ? label : FormatSpoilerFreePageLabel(ps);
-                        EmitToast("Jumped to partner's page (" + displayLabel + ").");
+                        EmitToast("Viewing: " + displayLabel);
                     }
                 }
-                else if (showToast)
+                else
                 {
-                    string displayLabel = !string.IsNullOrEmpty(label) ? label : FormatSpoilerFreePageLabel(ps);
-                    EmitToast("On partner's page (" + displayLabel + ").");
+                    if (wantCenter)
+                    {
+                        QueuePendingCenter(reqFocusKind, reqFocusTarget, ps.id);
+                    }
+                    if (showToast)
+                    {
+                        string displayLabel = !string.IsNullOrEmpty(label) ? label : FormatSpoilerFreePageLabel(ps);
+                        EmitToast("On partner's page (" + displayLabel + ").");
+                    }
                 }
             }
             catch (Exception ex)
             {
                 Plugin.LogWarning("BookSync TryFlushPendingGoTo error: " + ex.Message);
                 ClearPendingGoTo();
+            }
+        }
+
+        private static void QueuePendingCenter(byte kind, string targetId, string pageId)
+        {
+            _pendingCenterKind = kind;
+            _pendingCenterTargetId = targetId ?? string.Empty;
+            _pendingCenterPageId = pageId ?? string.Empty;
+            _pendingCenterDeadline = Time.realtimeSinceStartup + 2.5f;
+        }
+
+        private static bool IsChapterRevealed(string disasterId)
+        {
+            if (string.IsNullOrEmpty(disasterId) || SaveData.it == null)
+            {
+                return false;
+            }
+            if (SaveData.it.HaveVisitedDisaster(disasterId))
+            {
+                return true;
+            }
+            SaveData.DisasterDataRo dd = SaveData.it.disasterRo[disasterId];
+            return dd != null && dd.revealedChartInBook;
+        }
+
+        public static BookSpec.PageSpec GetCurrentLocalPageSpec()
+        {
+            try
+            {
+                ResolveBookReflection();
+                Book active = Book.active;
+                if (active == null || !active.isActiveAndEnabled || _fiPageSpec == null)
+                {
+                    return null;
+                }
+                return _fiPageSpec.GetValue(active) as BookSpec.PageSpec;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static string GetLocalEditingFaceId()
+        {
+            try
+            {
+                ResolveBookReflection();
+                Book active = Book.active;
+                if (active == null || _fiFateEditor == null || _fiFateEditorFaceData == null)
+                {
+                    return string.Empty;
+                }
+                FateEditor fe = _fiFateEditor.GetValue(active) as FateEditor;
+                if (fe == null)
+                {
+                    return string.Empty;
+                }
+                SaveData.FaceData fd = _fiFateEditorFaceData.GetValue(fe) as SaveData.FaceData;
+                return fd != null ? (fd.id ?? string.Empty) : string.Empty;
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        /// <summary>
+        /// Maps a target to a Face ID strictly without spoilers:
+        /// - FocusKindFace returns its own faceId directly.
+        /// - FocusKindManifestName ONLY maps if the players themselves have assigned that name to a face.
+        /// </summary>
+        public static string ResolveSpoilerSafeFaceId(byte kind, string targetId)
+        {
+            if (string.IsNullOrEmpty(targetId))
+            {
+                return string.Empty;
+            }
+            if (kind == FocusKindFace)
+            {
+                return targetId;
+            }
+            if (kind == FocusKindManifestName && SaveData.it != null)
+            {
+                try
+                {
+                    SaveData.FaceData assigned = SaveData.it.FindFaceDataForNameId(targetId);
+                    if (assigned != null && !string.IsNullOrEmpty(assigned.id))
+                    {
+                        return assigned.id;
+                    }
+                }
+                catch
+                {
+                }
+            }
+            return string.Empty;
+        }
+
+        /// <summary>
+        /// Maps a target to a Crew Manifest row nameId strictly without spoilers:
+        /// - FocusKindManifestName returns its own nameId directly.
+        /// - FocusKindFace ONLY maps if the players themselves have entered a real crew name on that face.
+        /// </summary>
+        public static string ResolveSpoilerSafeManifestNameId(byte kind, string targetId)
+        {
+            if (string.IsNullOrEmpty(targetId))
+            {
+                return string.Empty;
+            }
+            if (kind == FocusKindManifestName)
+            {
+                return targetId;
+            }
+            if (kind == FocusKindFace && SaveData.it != null)
+            {
+                try
+                {
+                    SaveData.FaceDataRo f = SaveData.it.faceRo[targetId];
+                    if (f != null && IsRealCrewId(f.nameId))
+                    {
+                        return f.nameId;
+                    }
+                }
+                catch
+                {
+                }
+            }
+            return string.Empty;
+        }
+
+        public static PageItem FindManifestRowItem(PageTemplate pt, string nameId)
+        {
+            if (pt == null || string.IsNullOrEmpty(nameId))
+            {
+                return null;
+            }
+            string wantAction = "manifest-" + nameId;
+            if (pt.pageItems != null)
+            {
+                for (int i = 0; i < pt.pageItems.Count; i++)
+                {
+                    PageItem pi = pt.pageItems[i];
+                    if (pi != null && pi.buttonSettings != null && string.Equals(pi.buttonSettings.actionId, wantAction, StringComparison.Ordinal))
+                    {
+                        return pi;
+                    }
+                }
+            }
+            return pt.FindPageItem(nameId);
+        }
+
+        private static void TickBookFocusAndPing()
+        {
+            float now = Time.realtimeSinceStartup;
+
+            if (_activeBookPing != null && (now - _activeBookPing.CreatedRealTime) >= BookPingLifetimeSeconds)
+            {
+                _activeBookPing = null;
+            }
+
+            if (!string.IsNullOrEmpty(_pendingCenterTargetId))
+            {
+                TryFlushPendingCenter(now);
+            }
+
+            if (!IsSyncActive())
+            {
+                return;
+            }
+
+            // In-Logbook portrait/entry ping: G on keyboard or L3 on controller.
+            if (!CoopOverlayUI.IsCapturingInput && !CoopNativeMenu.IsOpen && IsBookOpen())
+            {
+                Book active = Book.active;
+                if (active != null && !active.inAnim && !active.inTutorial && !_inRevealNewPages && !_revealBarrierActive
+                    && FocusAndInput.ConsumePingPressed())
+                {
+                    TriggerLocalBookPing(FocusKindNone, null);
+                }
+            }
+
+            if (!_forceResendFocus && now < _nextFocusPollTime)
+            {
+                return;
+            }
+            _nextFocusPollTime = now + FocusPollIntervalSeconds;
+
+            BookFocusState cur = ReadLocalBookFocus();
+            _localFocus = cur;
+
+            bool changed = _forceResendFocus
+                || cur.Kind != _lastSentFocus.Kind
+                || !string.Equals(cur.TargetId, _lastSentFocus.TargetId, StringComparison.Ordinal)
+                || !string.Equals(cur.PageId, _lastSentFocus.PageId, StringComparison.Ordinal)
+                || cur.FolioSource != _lastSentFocus.FolioSource
+                || !string.Equals(cur.FolioContextId, _lastSentFocus.FolioContextId, StringComparison.Ordinal)
+                || cur.IsEditing != _lastSentFocus.IsEditing;
+
+            if (changed)
+            {
+                _forceResendFocus = false;
+                _lastSentFocus = CloneFocus(cur);
+                SendBookFocusUpdate(cur);
+            }
+        }
+
+        private static BookFocusState CloneFocus(BookFocusState src)
+        {
+            BookFocusState c = new BookFocusState();
+            if (src != null)
+            {
+                c.Kind = src.Kind;
+                c.TargetId = src.TargetId ?? string.Empty;
+                c.PageId = src.PageId ?? string.Empty;
+                c.FolioSource = src.FolioSource;
+                c.FolioContextId = src.FolioContextId ?? string.Empty;
+                c.IsEditing = src.IsEditing;
+                c.UpdatedRealTime = src.UpdatedRealTime;
+            }
+            return c;
+        }
+
+        private static BookFocusState ReadLocalBookFocus()
+        {
+            BookFocusState st = new BookFocusState();
+            st.UpdatedRealTime = Time.realtimeSinceStartup;
+
+            try
+            {
+                ResolveBookReflection();
+                Book active = Book.active;
+                if (active == null || !active.isActiveAndEnabled || active.inAnim || active.inTutorial)
+                {
+                    return st;
+                }
+                BookSpec.PageSpec ps = _fiPageSpec != null ? (_fiPageSpec.GetValue(active) as BookSpec.PageSpec) : null;
+                BookContent content = _fiBookContent != null ? (_fiBookContent.GetValue(active) as BookContent) : null;
+                if (ps == null)
+                {
+                    return st;
+                }
+
+                st.PageId = ps.id ?? string.Empty;
+                ReadFolioRemapForPage(content, st.PageId, out st.FolioSource, out st.FolioContextId);
+
+                Popup topPopup = active.topPopup;
+                if (topPopup != null)
+                {
+                    if (topPopup.name == "ChooseFace")
+                    {
+                        BookContent.Selection sel = content != null ? content.GetSelection() : null;
+                        if (sel != null && !string.IsNullOrEmpty(sel.itemId) && Manifest.it != null && Manifest.it.GetCrew(sel.itemId) != null)
+                        {
+                            st.Kind = FocusKindFace;
+                            st.TargetId = sel.itemId;
+                            st.PageId = "folio-sketch";
+                            st.FolioSource = (byte)BookSpec.FolioSource.GlobalSketch;
+                            st.FolioContextId = sel.itemId;
+                            st.IsEditing = true;
+                            return st;
+                        }
+                        if (_fiFaceChooser != null && _fiFaceChooserNameId != null)
+                        {
+                            FaceChooser fc = _fiFaceChooser.GetValue(active) as FaceChooser;
+                            string nameId = fc != null ? (_fiFaceChooserNameId.GetValue(fc) as string) : null;
+                            if (!string.IsNullOrEmpty(nameId) && Manifest.it != null && Manifest.it.GetCrew(nameId) != null)
+                            {
+                                st.Kind = FocusKindManifestName;
+                                st.TargetId = nameId;
+                                st.PageId = "scrollable-manifest";
+                                st.FolioSource = FolioSourceNone;
+                                st.FolioContextId = string.Empty;
+                                st.IsEditing = true;
+                                return st;
+                            }
+                        }
+                    }
+
+                    if (IsPopupOpenInStack(active, "EditFate"))
+                    {
+                        string editFace = GetLocalEditingFaceId();
+                        if (!string.IsNullOrEmpty(editFace))
+                        {
+                            st.Kind = FocusKindFace;
+                            st.TargetId = editFace;
+                            st.IsEditing = true;
+                            return st;
+                        }
+                    }
+
+                    return st;
+                }
+
+                // No popup active: inspect current folio selection or EventSystem button selection.
+                if (ps.templateId == BookSpec.TemplateId.FolioSketch)
+                {
+                    BookContent.Selection sel = content != null ? content.GetSelection() : null;
+                    if (sel != null && !string.IsNullOrEmpty(sel.itemId) && Manifest.it != null && Manifest.it.GetCrew(sel.itemId) != null)
+                    {
+                        st.Kind = FocusKindFace;
+                        st.TargetId = sel.itemId;
+                    }
+                    return st;
+                }
+
+                if (ps.templateId == BookSpec.TemplateId.FolioDeck)
+                {
+                    BookContent.Selection sel = content != null ? content.GetSelection() : null;
+                    if (sel != null && !string.IsNullOrEmpty(sel.itemId) && SaveData.it != null)
+                    {
+                        SaveData.MomentDataRo md = SaveData.it.momentRo[sel.itemId];
+                        if (md != null && md.visited)
+                        {
+                            st.Kind = FocusKindMoment;
+                            st.TargetId = sel.itemId;
+                        }
+                    }
+                    return st;
+                }
+
+                if (ps.templateId == BookSpec.TemplateId.FolioChart)
+                {
+                    BookContent.Selection sel = content != null ? content.GetSelection() : null;
+                    if (sel != null && !string.IsNullOrEmpty(sel.itemId) && IsChapterRevealed(sel.itemId))
+                    {
+                        st.Kind = FocusKindChapter;
+                        st.TargetId = sel.itemId;
+                    }
+                    return st;
+                }
+
+                GameObject selGo = EventSystem.current != null ? EventSystem.current.currentSelectedGameObject : null;
+                PageItem pi = selGo != null ? selGo.GetComponentInParent<PageItem>() : null;
+                string actionId = (pi != null && pi.buttonSettings != null) ? (pi.buttonSettings.actionId ?? string.Empty) : string.Empty;
+                if (string.IsNullOrEmpty(actionId))
+                {
+                    return st;
+                }
+
+                if (ps.templateId == BookSpec.TemplateId.ScrollableManifest)
+                {
+                    if (actionId.StartsWith("manifest-", StringComparison.Ordinal))
+                    {
+                        string nameId = actionId.Substring("manifest-".Length);
+                        if (Manifest.it != null && Manifest.it.GetCrew(nameId) != null)
+                        {
+                            st.Kind = FocusKindManifestName;
+                            st.TargetId = nameId;
+                        }
+                    }
+                    return st;
+                }
+
+                if (ps.templateId == BookSpec.TemplateId.Death && ps.revealed && ps.deathSpec != null)
+                {
+                    if (actionId.EndsWith("edit-fate-death1", StringComparison.Ordinal) && !string.IsNullOrEmpty(ps.deathSpec.crewId1))
+                    {
+                        st.Kind = FocusKindFace;
+                        st.TargetId = ps.deathSpec.crewId1;
+                    }
+                    else if (actionId.EndsWith("edit-fate-death", StringComparison.Ordinal) && !string.IsNullOrEmpty(ps.deathSpec.crewId0))
+                    {
+                        st.Kind = FocusKindFace;
+                        st.TargetId = ps.deathSpec.crewId0;
+                    }
+                    return st;
+                }
+
+                if ((ps.templateId == BookSpec.TemplateId.Disappear || ps.templateId == BookSpec.TemplateId.Disappear2)
+                    && ps.revealed && ps.chapterSpec != null && ps.chapterSpec.disappearCrewIds != null)
+                {
+                    if (actionId.StartsWith("disappear", StringComparison.Ordinal) && actionId.EndsWith("-edit", StringComparison.Ordinal) && actionId.Length >= 10)
+                    {
+                        int idx;
+                        if (int.TryParse(actionId.Substring("disappear".Length, 1), out idx)
+                            && idx >= 0 && idx < ps.chapterSpec.disappearCrewIds.Length)
+                        {
+                            string cid = ps.chapterSpec.disappearCrewIds[idx];
+                            if (!string.IsNullOrEmpty(cid))
+                            {
+                                st.Kind = FocusKindFace;
+                                st.TargetId = cid;
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            return st;
+        }
+
+        private static bool IsPopupOpenInStack(Book book, string popupName)
+        {
+            if (book == null || string.IsNullOrEmpty(popupName))
+            {
+                return false;
+            }
+            if (book.topPopup != null && string.Equals(book.topPopup.name, popupName, StringComparison.Ordinal))
+            {
+                return true;
+            }
+            if (_fiPopupStack != null)
+            {
+                Stack<Popup> stack = _fiPopupStack.GetValue(book) as Stack<Popup>;
+                if (stack != null)
+                {
+                    foreach (Popup p in stack)
+                    {
+                        if (p != null && string.Equals(p.name, popupName, StringComparison.Ordinal))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static void ReadFolioRemapForPage(BookContent content, string pageId, out byte folioSource, out string folioContextId)
+        {
+            folioSource = FolioSourceNone;
+            folioContextId = string.Empty;
+            if (content == null || _fiFolioRemaps == null || string.IsNullOrEmpty(pageId))
+            {
+                return;
+            }
+            if (pageId != "folio-sketch" && pageId != "folio-deck" && pageId != "folio-chart")
+            {
+                return;
+            }
+            try
+            {
+                Dictionary<string, BookContent.FolioAddress> remaps = _fiFolioRemaps.GetValue(content) as Dictionary<string, BookContent.FolioAddress>;
+                BookContent.FolioAddress addr;
+                if (remaps != null && remaps.TryGetValue(pageId, out addr))
+                {
+                    folioSource = (byte)addr.source;
+                    folioContextId = addr.pageId ?? string.Empty;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void TryFlushPendingCenter(float now)
+        {
+            if (now >= _pendingCenterDeadline)
+            {
+                ClearPendingCenter();
+                return;
+            }
+            try
+            {
+                ResolveBookReflection();
+                Book active = Book.active;
+                if (active == null || !active.isActiveAndEnabled || active.inAnim || active.inTutorial)
+                {
+                    return;
+                }
+                BookSpec.PageSpec ps = GetCurrentLocalPageSpec();
+                if (ps == null || !string.Equals(ps.id, _pendingCenterPageId, StringComparison.Ordinal))
+                {
+                    return;
+                }
+                PageTemplate pt = active.topActivePageTemplate;
+                if (pt == null || !pt.isActiveAndEnabled)
+                {
+                    return;
+                }
+
+                byte kind = _pendingCenterKind;
+                string targetId = _pendingCenterTargetId;
+                ClearPendingCenter();
+
+                if (pt.id == BookSpec.TemplateId.FolioSketch)
+                {
+                    string faceId = ResolveSpoilerSafeFaceId(kind, targetId);
+                    PageItem pi = pt.FindPageItem("folio-sketch");
+                    if (!string.IsNullOrEmpty(faceId) && pi != null && pi.folio != null)
+                    {
+                        pi.folio.SetFocusPin(faceId);
+                    }
+                }
+                else if (pt.id == BookSpec.TemplateId.FolioDeck)
+                {
+                    PageItem pi = pt.FindPageItem("folio-deck");
+                    if (kind == FocusKindMoment && !string.IsNullOrEmpty(targetId) && pi != null && pi.folio != null)
+                    {
+                        pi.folio.SetFocusPin(targetId);
+                    }
+                }
+                else if (pt.id == BookSpec.TemplateId.FolioChart)
+                {
+                    PageItem pi = pt.FindPageItem("folio-chart");
+                    if (kind == FocusKindChapter && !string.IsNullOrEmpty(targetId) && pi != null && pi.folio != null)
+                    {
+                        pi.folio.SetFocusPin(targetId);
+                    }
+                }
+                else if (pt.id == BookSpec.TemplateId.ScrollableManifest)
+                {
+                    string nameId = ResolveSpoilerSafeManifestNameId(kind, targetId);
+                    PageItem rowPi = FindManifestRowItem(pt, nameId);
+                    if (rowPi != null)
+                    {
+                        CenterScrollableOnItem(pt, rowPi);
+                        if (rowPi.selectable != null && rowPi.selectable.isActiveAndEnabled && rowPi.selectable.interactable)
+                        {
+                            SelectionHelper.SetCurrent(rowPi.selectable);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogWarning("BookSync TryFlushPendingCenter error: " + ex.Message);
+                ClearPendingCenter();
+            }
+        }
+
+        private static void CenterScrollableOnItem(PageTemplate pt, PageItem rowPi)
+        {
+            if (pt == null || rowPi == null || rowPi.rt == null)
+            {
+                return;
+            }
+            try
+            {
+                Scrollable sc = pt.GetComponentInChildren<Scrollable>(true);
+                if (sc == null)
+                {
+                    return;
+                }
+                RectTransform scrollRt = sc.transform as RectTransform;
+                if (scrollRt == null)
+                {
+                    return;
+                }
+                Vector3 localInScroll = scrollRt.InverseTransformPoint(rowPi.rt.position);
+                // Scrollable anchoredPosition.y ranges from 0 (top) to sizeDelta.y - 360 (bottom).
+                float distFromTop = -localInScroll.y;
+                float maxScroll = Mathf.Max(0f, scrollRt.sizeDelta.y - 360f);
+                float targetY = Mathf.Clamp(Mathf.Round(distFromTop - 180f), 0f, maxScroll);
+                scrollRt.anchoredPosition = new Vector2(0f, targetY);
+            }
+            catch
+            {
+            }
+        }
+
+        private static string FormatSpoilerFreeFocusLabel(byte kind, string targetId, BookSpec.PageSpec ps)
+        {
+            try
+            {
+                if (kind == FocusKindFace && !string.IsNullOrEmpty(targetId))
+                {
+                    if (SaveData.it != null && Manifest.it != null)
+                    {
+                        SaveData.FaceDataRo f = SaveData.it.faceRo[targetId];
+                        if (f != null && IsRealCrewId(f.nameId))
+                        {
+                            Manifest.Crew guessed = Manifest.it.GetCrew(f.nameId);
+                            if (guessed != null && !string.IsNullOrEmpty(guessed.name))
+                            {
+                                return guessed.name;
+                            }
+                        }
+                    }
+                    if (ps != null && ps.templateId == BookSpec.TemplateId.FolioSketch)
+                    {
+                        return "Sketch Portrait";
+                    }
+                    return "Portrait";
+                }
+                if (kind == FocusKindManifestName && !string.IsNullOrEmpty(targetId) && Manifest.it != null)
+                {
+                    Manifest.Crew c = Manifest.it.GetCrew(targetId);
+                    if (c != null)
+                    {
+                        string display = !string.IsNullOrEmpty(c.shortName) ? c.shortName : c.name;
+                        return string.Format("Roster #{0} ({1})", c.index + 1, display);
+                    }
+                    return "Roster Entry";
+                }
+                if (kind == FocusKindMoment && !string.IsNullOrEmpty(targetId))
+                {
+                    Book active = Book.active;
+                    BookSpec spec = (active != null && _fiBookSpec != null) ? (_fiBookSpec.GetValue(active) as BookSpec) : null;
+                    BookSpec.PageSpec mps = spec != null ? spec.FindPage(targetId) : null;
+                    if (mps != null && mps.revealed && mps.pageNumL > 0)
+                    {
+                        return "Deck Pin (p. " + mps.pageNumL + ")";
+                    }
+                    return "Deck Pin";
+                }
+                if (kind == FocusKindChapter && !string.IsNullOrEmpty(targetId))
+                {
+                    Book active = Book.active;
+                    BookSpec spec = (active != null && _fiBookSpec != null) ? (_fiBookSpec.GetValue(active) as BookSpec) : null;
+                    BookSpec.PageSpec cps = spec != null ? spec.FindPage(targetId) : null;
+                    if (cps != null && cps.chapterSpec != null && !string.IsNullOrEmpty(cps.chapterSpec.numeral))
+                    {
+                        return "Chapter " + cps.chapterSpec.numeral;
+                    }
+                    return "Voyage Chart";
+                }
+            }
+            catch
+            {
+            }
+            string pageLbl = FormatSpoilerFreePageLabel(ps);
+            return string.IsNullOrEmpty(pageLbl) ? "Logbook" : pageLbl;
+        }
+
+        public static ActiveBookPing TriggerLocalBookPing(byte explicitKind, string explicitTargetId)
+        {
+            ResolveBookReflection();
+            Book active = null;
+            try { active = Book.active; } catch { active = null; }
+            if (active == null || !active.isActiveAndEnabled)
+            {
+                return null;
+            }
+
+            BookSpec.PageSpec ps = GetCurrentLocalPageSpec();
+            BookFocusState cur = ReadLocalBookFocus();
+
+            byte kind = explicitKind != FocusKindNone ? explicitKind : cur.Kind;
+            string targetId = !string.IsNullOrEmpty(explicitTargetId) ? explicitTargetId : cur.TargetId;
+            string pageId = cur.PageId;
+            byte folioSource = cur.FolioSource;
+            string folioCtx = cur.FolioContextId;
+
+            // Smart fallback #1: on a revealed 1-victim Death page with nothing hovered, ping the victim portrait.
+            if (kind == FocusKindNone && ps != null && ps.templateId == BookSpec.TemplateId.Death
+                && ps.revealed && ps.deathSpec != null && !string.IsNullOrEmpty(ps.deathSpec.crewId0)
+                && string.IsNullOrEmpty(ps.deathSpec.crewId1))
+            {
+                kind = FocusKindFace;
+                targetId = ps.deathSpec.crewId0;
+                pageId = ps.id;
+            }
+
+            // Smart fallback #2: page-level ping if nothing specific is hovered.
+            if (kind == FocusKindNone && ps != null && !string.IsNullOrEmpty(ps.id))
+            {
+                kind = FocusKindPage;
+                targetId = ps.id;
+                pageId = ps.id;
+            }
+
+            if (kind == FocusKindNone)
+            {
+                return null;
+            }
+
+            string label = FormatSpoilerFreeFocusLabel(kind, targetId, ps);
+            string sender = CoopConfig.Nick ?? "Inspector";
+            uint pingId = ((uint)SessionManager.LocalPlayerId << 24) | (_nextBookPingSeq++ & 0x00FFFFFFu);
+
+            ActiveBookPing ping = new ActiveBookPing();
+            ping.PingId = pingId;
+            ping.Kind = kind;
+            ping.TargetId = targetId ?? string.Empty;
+            ping.PageId = pageId ?? string.Empty;
+            ping.FolioSource = folioSource;
+            ping.FolioContextId = folioCtx ?? string.Empty;
+            ping.Label = label;
+            ping.SenderNick = sender;
+            ping.IsLocal = true;
+            ping.CreatedRealTime = Time.realtimeSinceStartup;
+            _activeBookPing = ping;
+
+            PlayBookPingSound(true);
+            EmitToast("Pinged in Logbook: " + label);
+
+            FlightRecorder.Record("book.ping.sent", new Dictionary<string, object>
+            {
+                { "pingId", (int)pingId },
+                { "kind", (int)kind },
+                { "targetId", ping.TargetId },
+                { "pageId", ping.PageId },
+                { "label", label }
+            });
+
+            if (IsSyncActive())
+            {
+                byte[] payload = Protocol.EncodePayload(delegate(BinaryWriter bw)
+                {
+                    bw.Write(ping.PingId);
+                    bw.Write(ping.Kind);
+                    bw.Write(ping.TargetId);
+                    bw.Write(ping.PageId);
+                    bw.Write(ping.FolioSource);
+                    bw.Write(ping.FolioContextId);
+                    bw.Write(ping.Label);
+                    bw.Write(ping.SenderNick);
+                });
+                SessionManager.SendReliable(MsgType.BookPing, payload);
+            }
+
+            return ping;
+        }
+
+        private static void SendBookFocusUpdate(BookFocusState st)
+        {
+            if (!IsSyncActive() || st == null)
+            {
+                return;
+            }
+            byte[] payload = Protocol.EncodePayload(delegate(BinaryWriter bw)
+            {
+                bw.Write(st.Kind);
+                bw.Write(st.TargetId ?? string.Empty);
+                bw.Write(st.PageId ?? string.Empty);
+                bw.Write(st.FolioSource);
+                bw.Write(st.FolioContextId ?? string.Empty);
+                bw.Write(st.IsEditing);
+            });
+            SessionManager.SendReliable(MsgType.BookFocusUpdate, payload);
+        }
+
+        private static void HandleBookFocusUpdate(BinaryReader br)
+        {
+            BookFocusState st = new BookFocusState();
+            st.Kind = br.ReadByte();
+            st.TargetId = br.ReadString();
+            st.PageId = br.ReadString();
+            st.FolioSource = br.ReadByte();
+            st.FolioContextId = br.ReadString();
+            st.IsEditing = br.ReadBoolean();
+            st.UpdatedRealTime = Time.realtimeSinceStartup;
+            _partnerFocus = st;
+        }
+
+        private static void HandleBookPing(BinaryReader br)
+        {
+            ActiveBookPing ping = new ActiveBookPing();
+            ping.PingId = br.ReadUInt32();
+            ping.Kind = br.ReadByte();
+            ping.TargetId = br.ReadString();
+            ping.PageId = br.ReadString();
+            ping.FolioSource = br.ReadByte();
+            ping.FolioContextId = br.ReadString();
+            ping.Label = br.ReadString();
+            ping.SenderNick = br.ReadString();
+            ping.IsLocal = false;
+            ping.CreatedRealTime = Time.realtimeSinceStartup;
+
+            if (string.IsNullOrEmpty(ping.SenderNick))
+            {
+                ping.SenderNick = GetPartnerDisplayName();
+            }
+            if (string.IsNullOrEmpty(ping.Label))
+            {
+                ping.Label = "Logbook";
+            }
+
+            _activeBookPing = ping;
+
+            FlightRecorder.Record("book.ping.received", new Dictionary<string, object>
+            {
+                { "pingId", (int)ping.PingId },
+                { "kind", (int)ping.Kind },
+                { "targetId", ping.TargetId },
+                { "pageId", ping.PageId },
+                { "label", ping.Label },
+                { "sender", ping.SenderNick }
+            });
+
+            PlayBookPingSound(false);
+        }
+
+        private static void PlayBookPingSound(bool isLocal)
+        {
+            try
+            {
+                Book active = Book.active;
+                if (active != null && active.isActiveAndEnabled && active.audioKit != null)
+                {
+                    active.audioKit.Play(isLocal ? "tap" : "selchange");
+                    return;
+                }
+                if (_cachedBookPingClip == null && !_triedBookPingClip)
+                {
+                    AudioKit[] kits = Resources.FindObjectsOfTypeAll<AudioKit>();
+                    if (kits != null)
+                    {
+                        for (int i = 0; i < kits.Length && _cachedBookPingClip == null; i++)
+                        {
+                            if (kits[i] == null) continue;
+                            _cachedBookPingClip = kits[i].GetNextAudioClip("selchange")
+                                ?? kits[i].GetNextAudioClip("tap")
+                                ?? kits[i].GetNextAudioClip("popup-open");
+                        }
+                    }
+                    if (_cachedBookPingClip != null)
+                    {
+                        _triedBookPingClip = true;
+                    }
+                }
+                if (_cachedBookPingClip != null)
+                {
+                    AudioOneShot.Play(_cachedBookPingClip, false, 0.7f);
+                }
+            }
+            catch
+            {
             }
         }
 
@@ -1107,6 +2241,12 @@ namespace ObraDinnCoop.Sync
             _fiPageSpec = bt.GetField("pageSpec", instNonPub);
             _fiBookSpec = bt.GetField("bookSpec", instNonPub);
             _fiBookmark = bt.GetField("bookmark", instNonPub);
+            _fiFateEditor = bt.GetField("fateEditor", instNonPub);
+            _fiFaceChooser = bt.GetField("faceChooser", instNonPub);
+            _fiPopupStack = bt.GetField("popupStack", instNonPub);
+            _fiFateEditorFaceData = typeof(FateEditor).GetField("faceData", instNonPub);
+            _fiFaceChooserNameId = typeof(FaceChooser).GetField("nameId", instNonPub);
+            _fiFolioRemaps = typeof(BookContent).GetField("folioRemaps", instNonPub);
             _miCloseAllPopupsInstantly = bt.GetMethod("CloseAllPopupsInstantly", instNonPub, null, new Type[] { typeof(bool) }, null);
             _miCloseTopPopupInstantly = bt.GetMethod("CloseTopPopupInstantly", instNonPub, null, Type.EmptyTypes, null);
             _miQueueAnim = bt.GetMethod("QueueAnim", instNonPub, null, new Type[] { typeof(BookAnim.Atom) }, null);
@@ -1630,6 +2770,12 @@ namespace ObraDinnCoop.Sync
                 case MsgType.BookPageUpdate:
                     HandleBookPageUpdate(br);
                     break;
+                case MsgType.BookFocusUpdate:
+                    HandleBookFocusUpdate(br);
+                    break;
+                case MsgType.BookPing:
+                    HandleBookPing(br);
+                    break;
             }
         }
 
@@ -2121,6 +3267,22 @@ namespace ObraDinnCoop.Sync
                 res["partnerNavPageId"] = _partnerNavPageId;
                 res["partnerPageLabel"] = _partnerPageLabel;
                 res["followPartnerPage"] = _followPartnerPage;
+                res["localFocus"] = FocusToDict(_localFocus);
+                res["partnerFocus"] = FocusToDict(_partnerFocus);
+                ActiveBookPing activePing = GetActiveBookPingForDisplay();
+                if (activePing != null)
+                {
+                    Dictionary<string, object> pd = new Dictionary<string, object>();
+                    pd["pingId"] = (int)activePing.PingId;
+                    pd["kind"] = (int)activePing.Kind;
+                    pd["targetId"] = activePing.TargetId;
+                    pd["pageId"] = activePing.PageId;
+                    pd["label"] = activePing.Label;
+                    pd["sender"] = activePing.SenderNick;
+                    pd["isLocal"] = activePing.IsLocal;
+                    res["activeBookPing"] = pd;
+                }
+                res["focusOverlay"] = BookFocusOverlay.GetDebugState();
                 bool haveBook = false;
                 try { haveBook = SaveData.it != null && SaveData.it.HaveWatchAndBook(); } catch { }
                 res["haveWatchAndBook"] = haveBook;
@@ -2294,6 +3456,100 @@ namespace ObraDinnCoop.Sync
                 res["followPartnerPage"] = _followPartnerPage;
                 return res;
             });
+
+            CoopBridgeServer.Register("book.pingFocus", delegate(Dictionary<string, object> p)
+            {
+                byte kind = (byte)global::ObraDinnCoop.Bridge.SimpleJson.GetInt(p, "kind", FocusKindNone);
+                string targetId = global::ObraDinnCoop.Bridge.SimpleJson.GetString(p, "targetId", null);
+                ActiveBookPing ping = TriggerLocalBookPing(kind, targetId);
+                Dictionary<string, object> res = new Dictionary<string, object>();
+                res["triggered"] = ping != null;
+                if (ping != null)
+                {
+                    res["pingId"] = (int)ping.PingId;
+                    res["kind"] = (int)ping.Kind;
+                    res["targetId"] = ping.TargetId;
+                    res["pageId"] = ping.PageId;
+                    res["label"] = ping.Label;
+                }
+                return res;
+            });
+
+            CoopBridgeServer.Register("book.jumpToPing", delegate(Dictionary<string, object> p)
+            {
+                bool ok = JumpToActiveBookPing(false);
+                Dictionary<string, object> res = new Dictionary<string, object>();
+                res["triggered"] = ok;
+                return res;
+            });
+
+            CoopBridgeServer.Register("book.showInSketch", delegate(Dictionary<string, object> p)
+            {
+                if (!IsBookOpen())
+                {
+                    throw new InvalidOperationException("Book is not open");
+                }
+                string crewId = global::ObraDinnCoop.Bridge.SimpleJson.GetString(p, "crewId", string.Empty);
+                if (string.IsNullOrEmpty(crewId))
+                {
+                    throw new ArgumentException("Missing crewId");
+                }
+                Book.active.ShowInSketch(crewId);
+                Dictionary<string, object> res = new Dictionary<string, object>();
+                res["crewId"] = crewId;
+                return res;
+            });
+
+            CoopBridgeServer.Register("book.goToPage", delegate(Dictionary<string, object> p)
+            {
+                ResolveBookReflection();
+                if (!IsBookOpen())
+                {
+                    throw new InvalidOperationException("Book is not open");
+                }
+                string pageId = global::ObraDinnCoop.Bridge.SimpleJson.GetString(p, "pageId", string.Empty);
+                BookSpec spec = _fiBookSpec != null ? (_fiBookSpec.GetValue(Book.active) as BookSpec) : null;
+                BookSpec.PageSpec ps = spec != null ? spec.FindPage(pageId) : null;
+                if (ps == null)
+                {
+                    throw new ArgumentException("Unknown pageId: " + pageId);
+                }
+                Book.active.GoToPage(ps, 0.1f, false, null);
+                Dictionary<string, object> res = new Dictionary<string, object>();
+                res["pageId"] = ps.id;
+                return res;
+            });
+
+            CoopBridgeServer.Register("book.openFateEditor", delegate(Dictionary<string, object> p)
+            {
+                ResolveBookReflection();
+                if (!IsBookOpen())
+                {
+                    throw new InvalidOperationException("Book is not open");
+                }
+                string crewId = global::ObraDinnCoop.Bridge.SimpleJson.GetString(p, "crewId", string.Empty);
+                FateEditor fe = _fiFateEditor != null ? (_fiFateEditor.GetValue(Book.active) as FateEditor) : null;
+                if (fe == null || string.IsNullOrEmpty(crewId))
+                {
+                    throw new InvalidOperationException("FateEditor or crewId unavailable");
+                }
+                fe.OpenFromFace(crewId);
+                Dictionary<string, object> res = new Dictionary<string, object>();
+                res["crewId"] = crewId;
+                return res;
+            });
+        }
+
+        private static Dictionary<string, object> FocusToDict(BookFocusState st)
+        {
+            Dictionary<string, object> d = new Dictionary<string, object>();
+            d["kind"] = st != null ? (int)st.Kind : 0;
+            d["targetId"] = st != null ? (st.TargetId ?? string.Empty) : string.Empty;
+            d["pageId"] = st != null ? (st.PageId ?? string.Empty) : string.Empty;
+            d["folioSource"] = st != null ? (int)st.FolioSource : (int)FolioSourceNone;
+            d["folioContextId"] = st != null ? (st.FolioContextId ?? string.Empty) : string.Empty;
+            d["isEditing"] = st != null && st.IsEditing;
+            return d;
         }
 
         // ---- Harmony Patches (discovered automatically by Plugin.PatchModule) ----
@@ -2638,6 +3894,20 @@ namespace ObraDinnCoop.Sync
                     return;
                 }
                 BroadcastBookReveal(RevealKindChapter, disasterId);
+            }
+        }
+
+        [HarmonyPatch(typeof(BookAnim), "CaptureTransitionTexture", new Type[] { typeof(RenderTarget) })]
+        private static class Patch_BookAnimCaptureTransitionTexture
+        {
+            private static void Prefix()
+            {
+                BookFocusOverlay.SetSuppressedForCapture(true);
+            }
+
+            private static void Postfix()
+            {
+                BookFocusOverlay.SetSuppressedForCapture(false);
             }
         }
 
